@@ -1,0 +1,324 @@
+# =============================================================================
+# KPA + G-System 状态同步控制器 —— 运行配置
+# -----------------------------------------------------------------------------
+# 所有可变参数都在此文件，禁止在代码中硬编码。
+# 修改后重启服务生效：sudo systemctl restart kpa-sync
+# 演出前请用 python3 -c "import main; main.validate_config(main.load_config())" 校验。
+# =============================================================================
+
+kpa:
+  # KPA 地址。默认由 setup.sh 的 DHCP 服务固定分配为 192.168.10.10，无需手改。
+  host: "192.168.10.10"
+  # libkp 0.3.0 端口：发现与会话共用同一端口 5727（见 libkp/_generated.py PORT）
+  port: 5727
+
+  # 断线后重建会话的退避：5s 起，每次翻倍，上限 reconnect_max_s。
+  # 2026-11-28：由 2s/30s 放宽到 5s/60s。原先 2s 起始的退避会让瞬断在短时间
+  # 内反复建连，正是 KPA Head 固件堆内存断言的诱因之一（见 README 第 4 节）。
+  reconnect_interval_s: 5.0
+  reconnect_max_s: 60.0
+  # 单次 TCP 建连超时（秒）。libkp 自身握手超时由协议库决定（约 2s）。
+  timeout_s: 3.0
+  # libkp 周期性重开 CBOR control link 的间隔（秒）。0 = 关闭（官方默认）。
+  # 官方明确警告 "Connection churn wedges the device"，且设备能容忍的重开节奏
+  # 从未实测；Head 14.2.2 上周期性重开会让堆持续增长直至停机。
+  # 非 0 仅供受控实验，生产必须保持 0。
+  control_reopen_s: 0
+  # 链路状态变成 disconnected 后等待 libkp 内部 stream 自愈的宽限（秒）。
+  # 宽限期内恢复则不重建会话；超时才退回外层单次重连。避免"瞬断即新建 TCP"。
+  disconnect_grace_s: 20.0
+  # ---- 演出级快速链路检测（链路层，不依赖 KPA 推送）----
+  # 物理拔网线时 TCP 是半开状态，libkp 收不到 EOF，靠"事件停了"推断至少要好几秒，
+  # 演出中重插网线不可能等。改为直接读网卡载波 /sys/class/net/<iface>/carrier：
+  # 拔线瞬间内核即知（毫秒级），且完全不向 KPA 发请求，不制造任何连接抖动（churn）。
+  # link_iface 必须指向连 KPA 的那块网卡（本工程用 eth0 静态 192.168.10.11 + dnsmasq）；
+  # 留空 = 禁用链路层检测，退回下面的应用层兜底（Windows 开发机自动如此）。
+  link_iface: "eth0"
+  # 载波采样周期（毫秒），同时也是事件轮询的上限，保证拔线能在 ~100ms 内被发现。
+  link_poll_ms: 100
+  # 连续读到 N 次无载波才判定拔线，避免 sysfs 偶发抖动造成误判与误重建。
+  link_confirm_samples: 2
+  # 拔线后多久提示 DATA DELAY（演出要求 0.5s）。
+  data_delay_after_s: 0.5
+  # 拔线后多久切 KPA OFFLINE（演出要求 1s）。
+  link_offline_after_s: 1.0
+  # 插回网线后的快速重连窗口：窗口内用 relink_retry_s 密集重试，目标 1s 内恢复。
+  # 超出窗口仍未连上才回到上面的 reconnect_interval_s 常规退避。
+  relink_fast_window_s: 3.0
+  relink_retry_s: 0.25
+
+  # 链路死亡兜底判定：连续 N 秒没收到任何 KPA 事件就认定链路已断。
+  # 必要性：载波检测不可用（Windows / link_iface 留空）或"网线插着但 KPA 死机"
+  # 时，本地 connection 快照仍可能停在 connected，只有"事件流停了"能发现。
+  # 判定后置 conn_ok=false 并退回外层重建。必须大于 stale_after_s。
+  # 仅当本会话曾收到过事件才生效，避免 KPA 静默时误判并反复重建（churn）。
+  # 2026-11-28 由 10s 放宽到 30s：拔网线已由载波检测在 1s 内接管，这一层只做兜底，
+  # 放宽可避免 KPA 长时间无推送（演出间隙）被误判成死链而反复重建。
+  link_dead_after_s: 30.0
+
+  # MIDI 桥接指令的有效期（秒）。踩踏投递后若超过该时长仍未连上 KPA，
+  # 指令直接丢弃，不在重连后补执行——否则会把音色跳回几秒前踩的那一首。
+  midi_action_ttl_s: 1.5
+
+  # true = 内置模拟状态源，不连真实 KPA。仅用于本机调试 / 屏幕与 MIDI 验证。
+  # 正式演出必须为 false。
+  mock: false
+  # Mock 模式下可选：每 N 秒模拟一次断线，持续 M 秒；0 = 不模拟。
+  mock_drop_every_s: 0
+  mock_drop_duration_s: 3.0
+
+  # KPA 内部 bank / slot 均为 0-based；此处为显示/输出进行的偏移。
+  # performance_offset: 1 表示 KPA bank 0 -> Performance 1。
+  performance_offset: 1
+
+  # 调音表页面开关：读 ParamChanged(page=127, number=126) 的 Tuner Mode State。
+  # 实测 value=3 = 未踩 TUNER（Performance 页），value=1 = 进入调音表页。
+  # tuner_hold_s 保留兼容但不再用于页面判断。
+  tuner_hold_s: 2.0
+  # tuner deviance: 8192 = 准（NRPN $7C/$0F），14-bit。
+  # 现场实测 Head 不主动推送 deviance；即便发 tuner beacon 请求推送也拿不到，
+  # 进入 TUNER 页后的 request_param(0x7C,0x0F) 同样无响应。
+  # 界面只画绿区 + 压暗的动画指针，不显示任何 cents 文字（v1.4.5 起），
+  # 也绝不显示假的 0 cents 让人以为"已调准"。
+  # 2026-11-28 关闭 beacon：A/B 已确认它不是固件内存断言的诱因（关掉反而更快报错），
+  # 但关闭可减少周期性主动请求。TUNER 页识别靠 KPA 主动推送的参数事件，不受影响。
+  tuner_beacon: false
+  tuner_beacon_lease_s: 30
+  # 主动读取频率；连续失败达到上限后停止轮询，避免长期占用 libkp 唯一请求通道。
+  # 现场实测 Head 完全不响应 $7C/15，音分本就不可用；设为 0 彻底关闭 TUNER 页
+  # 内的主动请求，让运行期"零周期性主动请求"。0 = 关闭轮询。
+  tuner_deviance_poll_hz: 0
+  tuner_deviance_poll_max_failures: 20
+  # 量程 (deviance-8192)/8192 * 满量程。50 = ±50 cents；现场用 probe_deviance_poll.py 校准。
+  tuner_cents_full_scale: 50.0
+  # 调音条中间的绿色"准音区"半宽（± cents）。指针落进这一段即判为调准：
+  # 绿区提亮、指针转绿。KP Viewer 实测约 ±5 cents，可按手感调。
+  tuner_in_tune_cents: 5.0
+
+  # ---- Performance 名称（标题下方那行绿色小字，如 "Guthrie amps"）----
+  # libkp 0.3.0 的 state 树只有 rig / amp / cabinet 名称，没有 performance 名称，
+  # 但设备支持 $47（扩展字符串）按地址读取。
+  # 地址别再改成 0x10000：Kemper 的扩展地址是 5×7bit 编码（等价于 page*128+number），
+  # 现场实测 0x10000 **不应答**（RequestTimeoutError, address 65536），正确值是：
+  #     0x4000          当前 performance 名称   -> 报文 F0 00 20 33 00 7F 47 00 00 00 01 00 00 F7
+  #     0x4001~0x4005   该组 5 个 slot 的 rig 名（本工程不用）
+  # 判据来自 Kemper 论坛实测报文（$47 地址段 00 00 01 00 00，即 1<<14 = 0x4000）。
+  # 换组 / 首次连接后读取；换组瞬间 KPA 正在加载 rig，请求必然超时，故先等
+  # after_bank 秒，失败按 3/6/12/20s 递增重试，之后每分钟兜底一次，永不放弃
+  # （v1.4.6 现场问题：换组后名字永久消失，必须重启服务才回来）。
+  # 纯读取，不改变设备状态，不构成 churn（churn 指反复开合 TCP）。
+  # 现场可用 probe_perf_name.py 一次把 0x4000 / 0x4B00 两组地址都试出来；
+  # 若它连"基准检查"都不通过（Rig Volume / Rig Name 也超时），说明请求通道
+  # 不通而非地址错，用 probe_perf_name.py --product 2 再对比一次。
+  perf_name_enabled: true
+  perf_name_address: 0x4000        # 0 = 关闭（不请求）
+  # 注意：libkp 内部请求超时固定 300ms（REQUEST_TIMEOUT_MS），这里的值小于 0.3 才有意义，
+  # 写更大也不会等更久——设备不回应时 300ms 就先抛 RequestTimeoutError 了。
+  perf_name_timeout_s: 0.3
+  perf_name_after_bank_s: 1.2      # 换组后延迟多久发第一个请求（等 rig 加载完）
+  perf_name_retry_s: 3.0           # 失败后重试间隔基数，按 2 倍递增
+  perf_name_retry_max_s: 20.0      # 递增上限
+  perf_name_max_attempts: 5        # 递增重试次数，超过后转低频兜底
+  perf_name_idle_retry_s: 60.0     # 兜底间隔：一直读不到也每分钟试一次，不需要重启
+
+  # 调音表页内高频读取 strobe 相位的频率（20Hz = 动画流畅）。
+  # 只在 TUNER 页启用；平时不刷新，避免无谓开销。
+  status_poll_hz: 20
+
+  # Amp 六旋钮（Gain/Bass/Middle/Treble/Presence/Rig Volume）：
+  # 连接后主动 request_param 读一次初值，之后靠 ParamChanged 事件实时转动指针。
+  # 实测若 Head 不响应某地址，那一路保持无灯，不画假指针。
+  knob_poll: true
+  knob_read_timeout_s: 0.6
+
+  # 超过该秒数没有任何状态事件，屏幕显示“数据延迟”。
+  stale_after_s: 3.0
+
+  # libkp 连接策略：best_effort(推荐) / required / off
+  control: "best_effort"
+  # 连接后是否请求 46 条只读参数 burst（约 50ms），关闭则只等推送。
+  # 保留 true：单一长连接下只在启动时发一次；禁用会话回收后不会重复 burst。
+  sync_burst: true
+  # libkp RecyclePolicy：每 N 秒主动断开两条链路并重建会话（含一次 46 条 burst）。
+  # 官方出厂默认 600s，但这只是针对 Player "长时间持有会话会卡死"的假说，Head 未验证。
+  # 2026-11-28 实测：周期性重建会让 Head 14.2.2 堆内存持续增长直至触发固件断言。
+  # 0 = 禁用（必须）。会话保持单一长连接，重连只在真断线时发生。
+  recycle_session_s: 0.0
+
+  # Stomp 语义 -> libkp 效果槽名（A/B/C/D/X/MOD/DLY/REV）。
+  # 对齐 KP Viewer 的 8 个方块：A B C D / X Mod Dly Rev。
+  # amp 语义取 A 槽；如需改为其他槽，改这里并同步 cc_mapping 即可。
+  stomp_slots:
+    a: "A"
+    b: "B"
+    c: "C"
+    d: "D"
+    x: "X"
+    mod: "MOD"
+    delay: "DLY"
+    reverb: "REV"
+
+midi:
+  # 桥接模式下（G-System OUT -> Pi 的 MIDI IN）这项输出没有收益：
+  # Pi 的 OUT 与 G-System 的 OUT 在同一根线上，继续回发 CC50~54 有形成
+  # MIDI 环路的真实风险；且踏板 LED 同步已实测无效。需要恢复旧行为再改 true。
+  enabled: false
+  # 输出端口名包含该关键字即匹配；留空则匹配第一个可用输出端口。
+  device_name_keyword: "USB MIDI"
+  channel: 10                      # 1~16；必须与 G-System 的 MIDI Channel 一致（现场设为 10）
+  rescan_interval_s: 5.0           # 未就绪时的端口重扫周期
+  # 注意：send_program_change（perf→PC）与 slot_pc_mode（slot→PC）不要同时开，
+  # 两者都会发 PC，G-System 上会互相打架。二选一。
+  send_program_change: false       # P1：Performance 变化时发送 PC（perf-1）；PC 方案用下面的 slot_pc_mode
+  tuner_lock_cc: 0                 # P1：调音表激活时锁定脚钉的 CC；0 = 禁用
+  tuner_lock_value: 127
+  # Slot 同步模式（CC 方式，仅当 slot_pc_mode=false 时生效）：
+  #   independent = 每个 Slot 用独立 CC（匹配 G-System Preset1~5 的 Hold）：
+  #                 切到 Slot N 时 slot_ccs[N-1] 发 127，其余发 0。
+  #   value       = 单 CC 带值 1~5（旧方式，cc_mapping.slot.cc）。
+  slot_mode: "independent"
+  slot_ccs: [50, 51, 52, 53, 54]
+
+  # ---- PC 同步方案（实测 G-System 踏板 LED 不响应外部 CC，但支持 Program Change In）----
+  # 实测：Pi 发 CC 到 G-System 无法点亮踏板 LED（硬件不支持 CC→LED 映射）。
+  # 改用 PC：KPA 切 slot -> Pi 发 PC -> G-System 切预设 -> 预设里的效果状态带动 LED。
+  # 现场先跑 probe_pc.py 验证 G-System 是否响应 PC 切预设、LED 是否跟随，确认后再设为 true。
+  # true 时：slot 变化只发 PC，不再发上面的 slot CC（两套不同时发）。
+  slot_pc_mode: false
+  # PC program = slot - 1 + offset。G-System 预设号与 KPA slot 差几位就调这个值。
+  # 例：slot1 要切到 G-System 的预设 1（program 0）-> offset 0；要切到预设 6（program 5）-> offset 5。
+  slot_pc_offset: 0
+
+# ---- MIDI 输入桥接：G-System 的 MIDI OUT 接到 Pi 的 USB-MIDI IN ----
+# 2026-11-28 现场抓包确认 G-System 发的是标准 KPA CC 表（ch10）：
+#   CC17/18/19/20 = 效果块 A~D   CC27 = Delay   CC29 = Reverb
+#   CC30 = Tap   CC31 = Tuner   CC48 = Up   CC49 = Down   CC50~54 = slot 1~5
+# 处理策略：
+#   * CC48~54 与 Program Change：libkp 硬性拒收原始字节，必须翻译成
+#     Navigator 指令（step_rig / select_slot / navigate_to）。
+#   * CC17~20 / 27 / 29：踏板是 Toggle 模式（踩一下 127、再踩一下 0，一次踩踏
+#     只发一条消息），值本身就是目标状态，直接映射为 set_effect_enabled(槽位, 值)。
+#     不翻转、不读 KPA 当前状态：幂等，且不会因读到旧状态把块按反。
+#   * CC30 Tap / CC31 Tuner：走 libkp 的 tap_tempo / tuner_mode。
+#   * 其余 CC（音量、表情踏板等）：原样字节透传给 KPA（send_raw），仅改写通道位。
+midi_in:
+  enabled: true                    # 接线改到 Pi 后设 true；不接就是收不到消息（无害）
+  device_name_keyword: "USB MIDI"  # 与 midi.device_name_keyword 同一根线
+  channel: 10                      # 只接受该通道；0 = 不过滤
+  kpa_channel: 1                   # 透传给 KPA 时改写的目标通道（1-based）
+                                   # 必要性：libkp 自己的 CC47/CC50~54 都发在通道 1，
+                                   # 且切 slot 有效；照抄 G-System 的 ch10 原始字节会被设备丢弃。
+                                   # 0 = 不改写（原样透传，用于排查）
+  updown_mode: "bank"              # bank = 上一组/下一组（整组跳 5 个 slot，默认）
+                                   # rig  = 逐音色（slot 1->2->…->5->下一组）
+  passthrough_others: true         # 其余 CC（踏板等）原样透传（仅改写通道）
+  fx_debounce_ms: 300              # 同一效果块的重复报文去抖（正常踩踏间隔 >0.5s，不会误伤）
+  rescan_interval_s: 5.0           # USB-MIDI 未就绪时的重扫周期
+
+display:
+  width: 1024
+  height: 600
+  font_main_px: 72
+  font_sub_px: 36
+  # 标题下 performance 名称、Amp/Cabinet 值的字号（px）；0 = 按屏高自适应。
+  # 注意：这里的 px 是「字号」，不等于屏幕上量到的字高。字高取决于实际加载的字体：
+  #   - DejaVuSans（font_path 有效时）：字高 ≈ 字号 × 0.72
+  #   - pygame 内置 freesansbold（font_path 缺失时的兜底）：字高 ≈ 字号 × 0.50
+  # 现场 Pi 没装 fonts-dejavu-core，走的是兜底字体，所以 32 号只画出 16px 的字。
+  # 内置字体下的实测对照：36→17px、40→20px、46→23px、52→26px、56→28px。
+  font_perf_px: 52                 # 只影响 performance 名称那一行；52 ≈ 26px 字高（≈DejaVu 36 号）
+  font_amp_px: 0                   # 只影响 Amp/Cabinet 的值；0 = 自适应（内置字体下仅约 16px）
+  background: "#000000"
+  color_on: "#00FF66"
+  color_off: "#707070"
+  color_text: "#FFFFFF"
+  color_warn: "#FFB000"
+  # 调音页指针压进准音区时的颜色（明黄）。默认 #FFD400：黄在绿底上对比最强，
+  # 指针若变绿会"融进"绿区看不出来；嫌不够亮可提到 #FFEB3B / #FFF176。
+  color_warn_hot: "#FFD400"
+  color_error: "#FF4444"
+  # 字体文件；不存在时自动退回 pygame 内置字体。
+  font_path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+  # auto / fbcon / dummy。树莓派 Lite 上 auto 会检测 /dev/fb0 并选用 fbcon；
+  # dummy 用于无屏幕的本机自测。
+  driver: "auto"
+  redraw_hz: 20                    # 兜底心跳重绘；状态变化会立即重绘。20Hz 保证 tuner 动画流畅
+  # 临时诊断：true 时每 5 秒在日志打印实际重绘 fps 与单帧耗时，调完改回 false。
+  log_fps: false
+
+  temp_warn_c: 80
+  # KP Viewer 风格：8 个方块各自独立配色；开启时亮描边+辉光底，关闭时压暗。
+  color_a: "#FF3B30"
+  color_x: "#FFB000"
+  # Amp 区：统一背景色，左侧名称 + 右侧六旋钮 15 灯 270° 弧（Kemper 实机风格）。
+  amp_background: "#121212"
+  knob_led_on: "#22D3EE"         # 亮灯青色
+  knob_led_off: "#30363D"        # 灭灯暗灰
+  knob_cap: "#C9D1D9"           # 旋钮中心帽
+  stomp_colors:
+    a: "#FF5A36"       # 橙红
+    b: "#2E86FF"       # 蓝
+    c: "#B14CFF"       # 紫
+    d: "#00D2D2"       # 青
+    x: "#FF3B8E"       # 品红
+    mod: "#3D7BFF"     # 蓝
+    delay: "#00B8D4"   # 青
+    reverb: "#00E676"  # 绿
+  stomp_labels:
+    a: "A"
+    b: "B"
+    c: "C"
+    d: "D"
+    x: "X"
+    mod: "Mod"
+    delay: "Dly"
+    reverb: "Rev"
+  # 从 KPA 抓取到的官方效果类型名 -> 界面短标签（右侧小字）。
+  # 未列出的名字原样显示；key 必须是 libkp type_name 的精确字符串。
+  stomp_name_overrides:
+    "Kemper Drive": "Drive"
+    "Green Scream": "Green Scream"
+    "Vintage Chorus": "Chorus"
+    "Graphic Equalizer": "EQ"
+    "Single Delay": "Delay"
+    "Legacy Delay": "Delay"
+    "Hall Reverb": "Reverb"
+    "Wah Wah": "Wah"
+
+# 语义 -> CC 号。已按现场 G-System 踏板设置表对齐（表里的 MIDI CC 列）。
+# 注意：仅 "RECEIVE" 绑定与下表一致时 G-System 才会响应；若你表里是 Send CC
+# 而接收另有一套值，把这里改成接收值即可，其余逻辑不用动。
+cc_mapping:
+  slot:
+    cc: 100                        # 仅 midi.slot_mode=value 时使用（现在默认 independent）
+  tuner:
+    cc: 31                         # BOOST / Switch 11 / Hold
+  a:
+    cc: 17                         # COMP / Switch 2 / Stomp A / Toggle
+  b:
+    cc: 18                         # LOOP1 / Switch 3 / Stomp B / Toggle
+  c:
+    cc: 19                         # LOOP2 / Switch 4 / Stomp C / Toggle
+  d:
+    cc: 20                         # LOOP3 / Switch 5 / Stomp D / Toggle
+  x:
+    cc: 110                        # G-System 无对应踏板，保留不生效
+  delay:
+    cc: 27                         # DELAY / Switch 9 / Toggle
+  reverb:
+    cc: 29                         # REVERB / Switch 10 / Toggle
+  mod:
+    cc: 105                        # MOD / Switch 6 未配功能，保留不生效
+  morph:
+    cc: 106                        # 0~127，G-System 无对应踏板，保留不生效
+
+logging:
+  # 必须放在"服务用户可写"的独立目录里：轮转靠 rename，需要目录写权限；
+  # /var/log 本身归 root 0755，把文件直接放进去即使 chown 过也无法轮转，
+  # 日志满 1MB 后会反复抛 PermissionError（journal 里一屏 Logging error）。
+  # setup.sh 会创建 /var/log/kpa_sync/ 并 chown 给服务用户。
+  file: "/var/log/kpa_sync/kpa-sync.log"
+  level: "WARNING"                 # 演出模式 WARNING；调试改 INFO
+  use_memory_only: false           # true = 不写 SD 卡，只输出到 journal/stderr
+  max_bytes: 1048576               # 单日志文件上限，超出后滚动
+  backup_count: 3

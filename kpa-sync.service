@@ -1,0 +1,19 @@
+[Unit]
+Description=KPA + G-System Status Sync Controller
+Documentation=file:/home/pi/kpa_sync/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/kpa_sync
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/kpa_sync/.venv/bin/python /home/pi/kpa_sync/main.py
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

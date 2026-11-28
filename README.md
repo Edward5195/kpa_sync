@@ -1,0 +1,630 @@
+# KPA + G-System 状态同步控制器
+
+树莓派 4B（2GB）作为中间节点：读取 Kemper Profiler（KPA Head）的真实状态送到 7 寸 HDMI 屏，同时把 TC G-System 的踩踏翻译成网络命令驱动 KPA，让屏幕显示与实际音色始终一致。
+
+**不接管音频链路**：音频通路不受影响。v1.4 起的接线是 `G-System MIDI OUT → Pi USB-MIDI IN`，Pi 再经网线控制 KPA（回退方式见下方说明）。
+
+---
+
+## 1. 数据流
+
+```
+KPA RJ45 ──网线── Pi4B eth0
+                    │  libkp（TCP，事件订阅，无轮询）
+                    ├──> 7" HDMI：Rig / Performance / Slot / Stomp / Tuner
+                    └──> 网络命令 ──> KPA（切 slot / 上下组 / tuner / tap，走 Navigator）
+
+G-System MIDI OUT ──5针DIN──> Pi 的 USB-MIDI IN（v1.4 起：踩踏先到 Pi）
+```
+
+> v1.3 及以前是 `G-System OUT → KPA IN` 直连、Pi 只旁听状态。v1.4 把这根线改接到 Pi，由 Pi 把踩踏翻译成网络命令发给 KPA（见 4.4 节）。若要回退，把线插回 KPA 并把 `midi_in.enabled` 设为 `false` 即可，程序其余部分不需改动。
+
+关键实现点：
+
+- **状态获取**：`libkp` 的 `DeviceModel` 同时持有 MIDI3 stream（参数推送、效果开关、调音表 strobe/音高）和 CBOR control link（state dump、Morph）。FAST/SLOW 事件统一从 `model.events()` 消费；两处例外需主动读：TUNER 页内读 deviance（见第 4 节，Head 不推送），连接后读四个 Amp EQ 旋钮初值（见第 5 节，这些参数不在 state 树里）。
+- **Amp 旋钮**：Gain/Rig Volume 在 state 树有字段，Bass/Middle/Treble/Presence 只有 NRPN 地址（`0x0B/4~7`），连接后主动 `request_param` 读一次初值，之后统一靠 `ParamChanged` 事件实时转动。读不到的路保持无灯，不画假指针。Amp/Cabinet 名称取 `state.amp.name`/`state.cabinet.name`，抓不到时界面回退显示 Performance 名（如 `001-Edward Practice`）。
+- **MIDI 去重**：每个 CC 保存 `last_value`，值未变绝不发送，避免每次全量推送都刷灯。
+- **MIDI 重连**：端口每 5s 重扫；打开/重开后强制补发一次全量状态。
+- **单一长连接（关键）**：只允许一次 TCP 建连 + 一次 46 条 sync burst，运行期只消费 KPA 主动推送，不做任何周期性主动请求。已禁用 libkp 出厂默认的 600s 会话回收、周期性 `control_reopen`，并去掉 `_session` 内层重连循环；断线只在真断开时按退避自愈（详见 4.1 / 4.2 节）。这是为避免 KPA Head 14.2.2 的 "Connection churn wedges the device" 固件内存断言。
+- **异常降级**：网络断开、端口丢失、配置非法、协议异常均不退出进程；屏幕给提示，后台自动重试。
+- **屏幕**：`pygame` 直接写 framebuffer，不装 Desktop；状态变化立即重绘，另有 2Hz 兜底心跳。
+
+---
+
+## 2. 硬件与供电红线
+
+| 设备 | 用途 | 要点 |
+|---|---|---|
+| Raspberry Pi 4B 2GB | 主控 | 散热片 + 静音风扇，封闭箱体内必需 |
+| microSD ≥16GB | 系统盘 | Class 10 / A1 以上 |
+| 7" HDMI 屏 | 状态显示 | 1024×600，5V USB 供电，舞台强光下可读 |
+| 千兆网线 ≤3m | Pi ↔ KPA | CAT5e 以上，尽量短 |
+| USB-MIDI 适配器 | 输出到 G-System | Class 兼容即可（UM-ONE mk2 / CH345 等） |
+| 5 针 MIDI 线 | 接 G-System MIDI IN | 标准线 |
+| 5V 3A 独立电源 | Pi + 屏 | 必须与 KPA / G-System 分回路 |
+
+**供电红线（务必遵守）**
+
+1. **严禁从 KPA 的 USB 口取电给 Pi**。KPA 后面板 USB-B 是 Device 口、前面板 USB-A 供电有限，带 Pi4B 会触发限流，可能导致 KPA USB 控制器复位甚至音频异常。
+2. **严禁 Pi、HDMI 屏、KPA、G-System 共用一路非隔离电源**：这是典型的吉他地环路底噪来源。必须隔离，或至少用不同电源适配器。
+3. HDMI 屏与 Pi 可共用一路隔离后的 5V，但总输出要 ≥3A。
+
+---
+
+## 3. 网络（开箱即用）
+
+**默认方案：Pi 的 eth0 就是 DHCP 服务器，KPA 保持出厂 DHCP 设置，无需进面板改 IP。**
+
+| 设备 | IP | 来源 |
+|---|---|---|
+| Pi eth0 | 192.168.10.11/24 | `setup.sh` 设为静态 |
+| KPA | 192.168.10.10 | Pi 上的 `dnsmasq` 自动分配 |
+
+`setup.sh` 会在 `/etc/dnsmasq.d/kpa.conf` 写入**单地址地址池** `192.168.10.10`（`port=0` 只做 DHCP 不做 DNS、`interface=eth0`、`dhcp-authoritative`）。专用链路上只有 KPA 一个 DHCP 客户端，因此它必然拿到这个地址，`config.yaml` 的 `kpa.host` 无需改动，也不用先查 MAC。
+
+如需更严格的绑定，安装时可选传入 MAC：`KPA_MAC=aa:bb:cc:dd:ee:ff sudo bash setup.sh`；不传同样固定 IP，通常不必查。
+
+验证：
+
+```bash
+ping 192.168.10.10
+journalctl -u dnsmasq -n 20 --no-pager     # 应看到 DHCPDISCOVER / DHCPOFFER
+journalctl -u kpa-sync -n 50 --no-pager
+```
+
+**边界**：
+
+- eth0 上**不能再有另一个 DHCP 服务器**（例如还接着带 DHCP 的路由器）。这是 Pi ↔ KPA 专用网段，不要接入办公/家庭主网。
+- 远程 SSH 安装时用 `CONFIGURE_NETWORK=0 sudo bash setup.sh` 跳过网络改动，否则 eth0 改为静态 IP 会断开 SSH；此时须自行保证 KPA 的 `192.168.10.10` 可达。
+- KPA 只有 RJ45 网口，不能连 Wi‑Fi 热点；本方案不是开 Wi‑Fi AP。
+
+**直连 vs 交换机**：首版按 `KPA ↔ Pi` 直连实现。直连在高频状态流（尤其调音表）下有丢包风险，表现与 iPad Rig Manager 直连卡顿一致。若现场出现调音表卡顿或频繁掉线，加一个 5 口无管理交换机改为 `KPA ↔ SW ↔ Pi`，上层代码无需改动。
+
+> UDP 5727 是 Kemper 发现端口，**同一台设备上不要同时运行 Rig Manager**，否则会抢端口。本项目使用固定 IP 直连，不做发现，因此不受影响；但现场调试时若发现异常，先关掉 Rig Manager。
+
+---
+
+## 4. 软件依赖与 libkp 兼容性
+
+- OS：Raspberry Pi OS Lite（Bookworm），不装 Desktop
+- Python：3.11+（Bookworm 自带 3.11）
+- `requirements.txt`：
+
+```txt
+pyyaml>=6.0
+mido>=1.3.2
+python-rtmidi>=1.5.8
+pygame>=2.5.2
+libkp>=0.3.0
+```
+
+**libkp 获取方式**：PyPI 直接安装 `pip install libkp`（本项目验证版本 **0.3.0**，MIT 协议，源码 https://github.com/gotwalt/libkp ）。库本身仅依赖标准库。`setup.sh` 会在项目 `.venv` 中安装，systemd 服务使用同一解释器。
+
+**兼容性预警（必须知道）**：
+
+- 上游仅在 **Profiler Player / 固件 14.2.1** 上验证过；**本项目目标 KPA Head 未被上游验证**。协议族据称通用，但 Head 上部分字段（实时音高、Rig 字符串等）可能缺失或频率更低。
+- **必须在真实 Head 上跑通再验收**，不能基于文档假设交付。
+- KPA 固件大版本升级可能破坏协议。届时等待社区跟进或重新适配 `kpa_client.py` 的 `_map()`；异常时程序会显示 `KPA 未连接` / 错误码并自动重试，不会崩溃或黑屏卡死。
+- **调音表页面开关（已在真实 Head 实测确认）**：读 libkp 的 `ParamChanged(page=127, number=126)` 即 “Tuner Mode State”。实测 `value=3` = 未踩 TUNER（Performance 页），`value=1` = 踩下 TUNER 进入调音表页。只有该状态位为 1 时才切到 TUNER 界面——弹琴、strobe_active 都不会误触发。`strobe_active` 在 Head 固件上常年为 True，不可用作页面判断。
+- **调音表音分（Head 实测限制）**：现场 `probe_deviance.py` 结果 `deviance_events=0`、快照 `deviance` 全为 `None`——**Head 不推送 deviance（$7C/15）**。libkp 官方协议文档明确：strobe_phase / strobe_segments 只是动画，**不能换算成音分**。因此控制器采取三级策略：① 连接后发 `send_beacon(tuner=True)` 请求推送；② 进入 TUNER 页后按 `tuner_deviance_poll_hz` 主动 `request_param(0x7C, 15)`；③ 两者都拿不到时显示 `cents --` + strobe 动画，**不显示假的 0 cents**。用 `probe_deviance_poll.py` 现场验证第 ② 步在你的固件上是否有效。
+- **Amp 旋钮与名称（需现场验证）**：Gain=`state.amp.gain`、Rig Volume=`state.rig.volume` 有现成字段；Bass/Middle/Treble/Presence 不在 state 树，靠连接后主动 `request_param(0x0B, 4~7)` 读初值、`ParamChanged` 事件实时转动。Amp/Cabinet 名取 `state.amp.name` / `state.cabinet.name`。若 Head 对某地址不响应（类似 deviance 的情况），那一路旋钮不亮灯；名称抓不到则回退显示 Performance 名。程序**不画假指针、不填假名字**。
+- Morph 只由 CBOR control 通道提供；control link 降级时 Morph 会停止更新，其他字段不受影响。
+- **固件内存断言（已定位根因，见 4.1 节）**：KPA Head 14.2.2 长连接运行数小时后出现 `Something unexpected happened` / `_sbrk_r` / `heap_end < &stack - 44KB` 停机。现场 A/B 确认与 Pi 的 TCP 连接相关，与 beacon、旋钮、音分请求内容无关；本版已从 Pi 端消除连接抖动来缓解。
+
+### 4.1 KPA 固件内存断言：根因与 Pi 端缓解
+
+**现象**：KPA 运行数小时后弹出内存保护断言并停机；停掉 `kpa-sync` 服务则整晚不复现。关掉 tuner beacon 后反而更快复现，说明不是请求内容的问题。屏幕右上角 `RECONN n` 持续上涨。
+
+**根因**：libkp 官方文档明确写着 *"Connection churn wedges the device. Not concurrency — churn."* 设备侧每次握手 / 46 条 sync burst 分配的堆不会随连接关闭而释放，反复开合 TCP 会累积到堆撞栈保留区。旧代码有四个叠加的 churn 源：
+
+| # | 位置 | 问题 |
+|---|---|---|
+| 1 | `ConnectOptions()` 出厂默认 | `recycle=RecyclePolicy(max_age=600)`，每 10 分钟主动断链 + 重建 + 一次 46 条 burst |
+| 2 | `_build_options()` | 主动设置 `control_reopen`，周期性重开 CBOR control link（官方默认关闭，且明确说重开节奏"故意没测"） |
+| 3 | `_session()` | 内层 `while` 反复 `connect()`，与 libkp 内部 `ReconnectPolicy.stream` 重连并存、互相打架 |
+| 4 | `_consume()` | 一看到 `disconnected` 就 `return`，瞬断也立刻重建整个会话（重放 burst 与旋钮初值读取） |
+
+**本版缓解（Pi 端，全部可配置）**：
+
+| 改动 | 配置项 | 效果 |
+|---|---|---|
+| 禁用会话回收 | `recycle_session_s: 0.0` | 显式传 `recycle=None`，覆盖出厂 600s 默认 |
+| 不重开 control link | `control_reopen_s: 0` | 不传该参数，回到官方默认关闭 |
+| 单一会话 | `_session()` 去掉内层 while | 只 connect 一次；瞬断由 libkp 内部 stream 在同一会话内自愈，不重放 burst |
+| 断开宽限 | `disconnect_grace_s: 20.0` | 持续断开 20s 才退回外层单次重连，短抖动不新建 TCP |
+| 退避放宽 | `reconnect_interval_s: 5.0` / `reconnect_max_s: 60.0` | 由 2s/30s 放宽，避免瞬断在短时间内反复建连 |
+| 零周期主动请求 | `tuner_beacon: false`、`tuner_deviance_poll_hz: 0` | 运行期只收推送；TUNER 页识别靠 `ParamChanged(127,126)`，不受影响 |
+
+**验收判据**：重启后 `RECONN` 数字应保持不变（只在真拔网线时才 +1）；`journalctl -u kpa-sync` 中不应频繁出现 `KPA 会话结束` / `KPA 会话重连中`。连续跑一晚不再报固件断言即视为缓解生效。
+
+> 注意：这是**缓解**而非固件修复。上游 libkp 只在 Profiler Player 14.2.1 验证过，Head 14.2.2 属未测机型；设备侧堆泄漏本身只能由 Kemper 固件修复。本版把触发条件（连接抖动）降到最低，不要再开启 `recycle_session_s` / `control_reopen_s`，也不要加"定时自动重连"——那正好是致病原因。
+
+### 4.2 断线检测与重连恢复（v1.2 回归修复）
+
+v1.2 把"重建会话"收得过紧，现场出现三个回归症状：
+
+| 症状 | 原因 |
+|---|---|
+| `RECONN` 指示消失 | 渲染器只在 `reconnect_count > 0` 时绘制；修完 churn 后计数归零，整块不画 |
+| 拔网线后仍显示 `KPA LINKED` | 物理拔网线是 TCP **半开**，没有 FIN/RST，libkp 收不到 EOF / read error，`state().connection` 本地快照永远停在 `connected`，也不发 `Disconnected` 事件；而 v1.2 关掉了所有主动请求，没有任何东西能触发 `_on_stream_lost` |
+| 插回网线也不重连 | `_consume()` 只在 `value == "disconnected"` 时启动宽限计时；libkp 内部 Backoff 让状态长期停在 `reconnecting`，该分支只计数、不计时、不 `return`；外层 `_run()` 因此永远不重建 |
+
+修复内容：
+
+1. **`RECONN` 常驻显示**：0 也画出来，正好作为现场验收判据（看它是否还在涨）。
+2. **数据新鲜度兜底 `link_dead_after_s: 10.0`**：本会话曾收到过事件、且连续 N 秒再无任何事件 → 判定链路已死，置 `conn_ok=false`（界面切 `KPA OFFLINE`）并 `return`，由 `_run()` 退避重建。物理拔网线的唯一可检测信号就是"事件流停了"。
+   - 只在 `ever_received=True` 时启用，避免 KPA 静默时误判并反复重建（反而制造 churn）。
+   - 链路从 `disconnected` / `reconnecting` 恢复时重置新鲜度计时并重新等待首个事件，避免恢复瞬间被死链判定打断。
+3. **`reconnecting` 纳入宽限计时**：状态持续 `disconnected` 或 `reconnecting` 超过 `disconnect_grace_s` 就退回外层重建，不再卡死在内部 Backoff 循环。
+4. `stale_after_s`(3s) 先给 `DATA DELAY` 提示，`link_dead_after_s`(10s) 才切 OFFLINE 并重建。
+
+4.2 的做法只能做到"几十秒级"恢复（`link_dead_after_s: 10s` + 5s 退避），演出中途磕掉网线不可接受。v1.3 改用链路层检测，见 4.3 节；`link_dead_after_s` 保留为**兜底**并放宽到 30s。
+
+### 4.3 演出级快速拔插：网卡载波检测（v1.3）
+
+**问题**：靠"KPA 不推数据"推断断线，本质上又慢又不可靠——检测精度受推送节奏限制，阈值调小会误判、误判就会重建会话，把 4.1 好不容易压下去的 churn 又放回来。
+
+**方案**：直接读网卡载波 `/sys/class/net/<iface>/carrier`。拔线瞬间内核 PHY 层就知道（毫秒级），读 sysfs **不产生任何网络流量**，因此完全不碰 KPA、不制造 churn。
+
+| 事件 | 检测方式 | 界面表现 | 是否重建会话 |
+|---|---|---|---|
+| 拔网线 | carrier 由 1→0（连续 2 次采样确认，去抖） | 0.5s 出 `DATA DELAY`，1.0s 切 `KPA OFFLINE`（大字 + `CABLE UNPLUGGED - WAITING FOR LINK`） | **否**（网线还拔着，重建必然失败） |
+| 网线仍拔着 | carrier 持续为 0 | 保持 OFFLINE，不刷日志 | **否**（静默等待，零握手） |
+| 插回网线 | carrier 由 0→1 且断开时长 ≥ 0.5s | 立即重建，连上即 `KPA LINKED` | **是，仅一次**（人工动作触发，`relink_retry_s=0.25s` 密集重试，窗口 3s） |
+| 极短闪断（磕接头，< 0.5s） | carrier 掉一格即回 | 不闪屏 | **否**（TCP 多半已自愈，不自作主张） |
+| 网线插着但 KPA 死机 | 无事件 + carrier 仍为 1 | 30s 后切 OFFLINE 并重建 | 是（`link_dead_after_s` 兜底） |
+| 载波不可用（Windows / 未配网卡） | `read_link_carrier` 返回 `None` | 退回 4.2 的应用层兜底 | 按 4.2 逻辑 |
+
+关键设计约束：
+
+1. **拔线期间绝不重试**。这是与 4.1 防 churn 的直接呼应：网线没插回时任何 `connect()` 都必然失败，只会白白制造 TCP 握手（正是 Head 固件堆泄漏的诱因）。
+2. **插回才重建，且只重建一次**。`_consume()` 在 carrier 0→1 时置 `_relink_fast_until = now + 3s` 并返回，`_run()` 在该窗口内以 0.25s 间隔快速重试，连上后立刻清窗口、恢复正常退避。这是人工拔插触发的一次性重连，不是周期性重建。
+3. **去抖**。连续 `link_confirm_samples=2` 次读到无载波才认定拔线，避免 sysfs 偶发抖动引发误判误重建。
+4. **有载波时不再用"事件静默"推断 `DATA DELAY`**，避免演奏间隙 KPA 不推送时底部一直闪提示。
+5. **`link_iface` 必须指向连 KPA 的那块网卡**（本工程为 `eth0`，静态 `192.168.10.11` + dnsmasq 给 KPA 分 `192.168.10.10`）。配错网卡会读不到载波 → 自动降级为应用层兜底，不会误报。
+
+时序验收（现场）：
+
+```bash
+# 拔网线：应该 0.5s 左右出 DATA DELAY，1s 左右切 KPA OFFLINE
+# 插回：           应该在 1s 左右回到 KPA LINKED
+journalctl -u kpa-sync -n 50 --no-pager | grep -E "载波|网线"
+```
+
+日志应有成对的「网线载波丢失」→「网线恢复（断开 N.NNs），立即重建会话」，且**拔线期间没有任何 `KPA 会话结束` 或连接重试日志**——这正是"不制造 churn"的证据。
+
+---
+
+### 4.4 MIDI 桥接：G-System 踩踏 → Pi → KPA（v1.4）
+
+**接线变更**：G-System 原本接 KPA 的那根 MIDI 线，改接到 Pi 的 USB-MIDI IN。KPA 不再直接收 MIDI，所有踩踏先到 Pi。
+
+**为什么不让 Pi 直接发 MIDI 给 KPA**：不需要。libkp 已把 KPA 的远程控制完整封装成命令（`select_slot` / `step_rig` / `step_bank` / `navigate_to` / `tuner_mode` / `tap_tempo` / `morph_*` / 踏板系列），全部走现有那条 TCP 主参数流——`send_control` 内部只调 `_enqueue`，而 `_enqueue` 只要求 `stream` 通道 OPEN，与 CBOR 控制链路无关，因此与 4.1 的防 churn 策略不冲突。多加一根 MIDI 线只会多一个故障点。
+
+**硬约束（libkp 源码级）**：
+- `send_raw()` / `send_control()` 对 **Program Change** 与 **CC48~54** 直接抛 `RigLoadRequiresNavigatorError`（`_generated.RIG_LOAD_CONTROLLERS = (48..54)`）。切音色只能走 Navigator，否则两条加载指令同时在途会让机器状态错乱。
+- 效果块 / Delay / Reverb / Tap / Tuner 全部改用 libkp 原生接口，不再透传原始字节（原因见 4.5 节的现场修正）。
+
+**现场抓包确认的 G-System 输出（ch10，2026-11-28）**：
+
+| CC | 含义 | Pi 的处理 |
+|---|---|---|
+| 48 / 49 | Up / Down | `step_bank(±1)` —— **上一组 / 下一组**（`updown_mode: rig` 时才逐音色） |
+| 50~54 | slot 1~5 | `select_slot(1~5)`，即 `navigate_to(bank*5+slot-1)` |
+| Program Change | 音色号 | `navigate_to(program)` |
+| 17/18/19/20 | 效果块 A~D | `set_effect_enabled(slot, value ≥ 64)` —— **按值下发**，不翻转 |
+| 27 / 29 | Delay / Reverb | 同上（槽位 DLY / REV） |
+| 30 / 31 | Tap / Tuner | `tap_tempo()` / `tuner_mode()` |
+| 其他 CC（7/11 等踏板） | 连续控制 | `send_raw()` 透传，通道位改写为 1 |
+| 0xFF（每条前夹一个） | System Reset | **丢弃**（不转给 KPA） |
+
+**为什么切音色类只在 `value ≥ 64` 时触发**：G-System 的踩踏是 press/release 成对发送（127 然后 0），若两条都触发，一次踩踏会连切两次。
+
+**效果块为什么按值下发、不做翻转**：这 6 个 CC 在 G-System 上是标准 **Toggle 模式**——踩一下发 `127`，再踩一下发 `0`，一次踩踏只发一条消息（不像 CC48~54 那样 127/0 成对）。所以 CC 值本身就是目标状态：`127` 开、`0` 关。翻转语义要多读一次 KPA 当前状态再取反，多一趟往返，而且读到旧值就会把块按反；按值写是幂等的，重复报文不会反向。`fx_debounce_ms`（默认 300ms，按槽位计）只用来吞掉偶发重复报文，正常踩踏间隔 ≥0.5s，不会误伤。
+
+**指令有效期 `kpa.midi_action_ttl_s`（默认 1.5s）**：踩踏投递后若超过该时长仍未连上 KPA，指令直接丢弃。断线时踩的那一脚不会在重连后补执行，否则音色会跳回几秒前那一首。
+
+**`midi.enabled` 默认改为 `false`**：桥接模式下 Pi 的 MIDI OUT 与 G-System 的 OUT 在同一根线上，继续回发 CC50~54 有形成 MIDI 环路的真实风险（G-System 转出 → Pi 再转给 KPA → 又发一次）；且踏板 LED 同步已实测无效，这条输出没有收益。要恢复旧行为改 `true`。
+
+**副作用与风险（如实说明）**：Pi 成为脚控的唯一通道，Pi 断电/服务挂了脚上就切不了音色。演出现场建议保留一根备用的 G-System → KPA 直连 MIDI 线（拔插即可切换），或接受该风险。
+
+---
+
+### 4.5 桥接首轮实测修正（v1.4.1）
+
+v1.4 上线后现场反馈三件事：CC50~54 正常；CC48/49 是"上一个/下一个音色"而不是"上一组/下一组"；CC17~20、27、29、30、31 踩了没有任何反应。逐条定因：
+
+| 现象 | 根因 | 修正 |
+|---|---|---|
+| CC48/49 逐音色 | v1.4 默认 `updown_mode: rig`，走的是 `step_rig(±1)` | 默认改 `bank`，走 `step_bank()`；libkp 内部即 `step_rig(±BANK_SLOTS)`，正是"整组跳、保住当前 slot" |
+| 效果块 / Delay / Reverb 无反应 | 透传的是 G-System 的原始字节 `0xB9`（ch10），而 libkp 自己的控制消息一律用 `CC_CHANNEL = 0`（MIDI 通道 1）发送，且走同一条 stream 通道切 slot 是有效的 → **KPA 参数流按通道 1 认消息，ch10 的原始字节被丢弃** | 改用 `set_effect_enabled()` 走参数写，库自己决定通道 |
+| Tap / Tuner 无反应 | 同上（`0xB9 0x1E`、`0xB9 0x1F` 被丢） | 改用 `tap_tempo()` / `tuner_mode()` 原生控制 |
+| 未知 CC（踏板类） | 同上 | 保留透传，但把状态字节通道位改写为 `midi_in.kpa_channel`（默认 1）；`0` = 不改写 |
+
+判断依据是**内部一致性**：Navigator 发出的 CC47 + CC50~54 用的就是通道 1，而切 slot 在你这台 Head 上是生效的；同一通道、同一 socket，说明设备认的是通道 1。若现场想验证，把 `kpa_channel` 改成 `10`（与 G-System 相同）再踩音量踏板，两者对比即可；效果块/Tap/Tuner 不受该项影响，它们已不走原始字节。
+
+---
+
+### 4.6 效果块改为按值下发（v1.4.2）
+
+v1.4.1 把 CC17~20/27/29 当成"只发 0"的踏板，用"读当前状态再取反"实现开关。二次抓包（每路踩 4 下）推翻了这一假设：
+
+```
+ 3.012s CC ch10 cc=17 value=0      <- 第 1 脚
+ 5.132s CC ch10 cc=17 value=127    <- 第 2 脚
+ 6.243s CC ch10 cc=17 value=0      <- 第 3 脚
+ 7.597s CC ch10 cc=17 value=127    <- 第 4 脚
+```
+
+四脚四条消息、值严格交替，且相邻两脚间隔 0.7~2s——这是标准 **Toggle 踏板**的行为（踏板自己记住开/关，每次踩踏只上报新状态），不是 press/release 成对。对比 CC48/49：每脚都是 `127` 紧跟 `0`（约 0.2s），四条消息才是一脚。
+
+| 项目 | v1.4.1（错） | v1.4.2（正） |
+|---|---|---|
+| 语义 | 翻转：读 `state().effect(slot).on` 再写反值 | 按值：`value ≥ 64` → 开，否则关 |
+| 依赖 | 需要先读到 KPA 当前状态 | 不读状态，直接写目标值 |
+| 重复报文 | 会被翻转两次（靠去抖兜） | 幂等，写两次仍是同一个状态 |
+| 第一脚 | 若 KPA 本来是开，值 0 反而被读成"关→开" | 值 0 就是关，行为与踏板指示一致 |
+
+代码改动：`midi_in.decode()` 返回 `("fx", (槽名, 是否开启))`；`KpaClient._apply_actions()` 直接 `set_effect_enabled(slot, on)`，不再调用 `model.state()`。`midi_in.fx_mode` 配置项随之废弃（旧配置留着只会打印一条提示，不影响启动）。
+
+**这也顺带解释了一个 v1.4.1 无法解释的现象**：翻转语义下，只要 G-System 与 KPA 的状态不同步（换了 rig、手拧了面板上的块），踩第一脚的结果就不可预测——现在按值下发，值与踏板指示灯永远一致。
+
+---
+
+### 4.7 日志轮转权限（v1.4.3）
+
+v1.4.2 上机后 journal 里刷出一屏：
+
+```
+--- Logging error ---
+Traceback (most recent call last):
+  File "/usr/lib/python3.13/logging/handlers.py", line 121, in rotate
+    self.rotate(self.baseFilename, dfn)
+PermissionError: [Errno 13] Permission denied: '/var/log/kpa_sync.log' -> '/var/log/kpa_sync.log.1'
+```
+
+**根因**：`RotatingFileHandler` 轮转靠 `rename`，而 rename 改的是**目录项**，需要 `/var/log` 目录本身的写权限。`/var/log` 归 root 且 0755，服务用户 `admin` 即使拥有 `kpa_sync.log` 也改不了名。日志一满 `max_bytes`（1MB），此后**每写一条**日志都会再试一次、再失败一次，于是 journal 被 traceback 刷满，而磁盘上的日志再也不滚动。
+
+这也解释了为什么"以前没事"：WARNING 级别下 1MB 要攒很久，MIDI 桥接上线后日志变多才撞到阈值。
+
+| 层面 | v1.4.3 的做法 |
+|---|---|
+| 根本解（setup.sh） | 建 `/var/log/kpa_sync/` 并 `chown` 给服务用户，日志改为 `/var/log/kpa_sync/kpa-sync.log`；旧路径的文件自动迁入 |
+| 代码兜底（main.py） | `setup_logging()` 先判目录是否可写，不可写就退回 stderr-only；`SafeRotatingFileHandler` 在轮转失败时**原地截断**继续写，只在第一次打印一句提示 |
+| 配置 | `logging.file` 改新路径；`max_bytes`/`backup_count` 语义不变 |
+
+代价说明：兜底路径下会丢历史日志（截断而非归档），但当前日志不丢、journal 不刷屏。只要按 setup.sh 装好目录，走的就是正常轮转。
+
+### 4.8 Performance 名称与调音页改版（v1.4.5；地址修正 v1.4.6；换组保持 v1.4.7）
+
+**① 标题下的 performance 名称**
+
+屏幕大字是 `003-01 Cornford GG clean`（bank-slot + rig 名），但演出时更想一眼看到这组音色属于哪套 performance，例如 `Guthrie amps`。
+
+难点在数据源：libkp 0.3.0 的 state 树只有 `rig.name` / `amp.name` / `cabinet.name`，**没有 performance 名称**（协议里 bank 只是编号）。设备本身支持按扩展地址读字符串（`$47`），地址是 **5×7bit 编码后的平铺值**（等价于 `page*128 + number`）：
+
+| 地址 | 内容 | 报文（产品字节用 libkp 默认 `0x00`） |
+|---|---|---|
+| **`0x4000`** | 当前 performance 名称（本工程用的就是它） | `F0 00 20 33 00 7F 47 00 00 00 01 00 00 F7` |
+| `0x4001`~`0x4005` | 该组 5 个 slot 的 rig 名 | 末字节 `01`~`05` |
+| `0x4B00`~`0x4B0E` | libkp 的"组预览"页（page 150）rig/amp/cabinet 名 | 备选，仅供核对 |
+
+> **踩过的坑（v1.4.6 修正）**：v1.4.5 把地址写成 `0x10000`，现场日志是
+> `RequestTimeoutError: no reply to the request at address 65536 after 300 ms` ——
+> 设备完全不应答。`0x10000` 等于 `1<<16`，而协议里这一组是 `1<<14 = 0x4000`；
+> 报文会变成地址段 `00 00 04 00 00`（错误）而不是 `00 00 01 00 00`（正确）。
+> 教训：**Kemper 的扩展地址只能按 5×7bit 分组推算，不能按"1 后面加零"猜**；
+> 单元测试现在直接断言地址段的字节，防止再改回去。
+
+所以客户端在**换组或首次连接**后发一条 `$47`（请求扩展字符串），把回包缓存下来：
+
+- 只在 perf 变化时读，不周期轮询——KPA 的敌人是连接抖动，不是读参数，但没必要一直问；
+- **换组后先等 `perf_name_after_bank_s`（默认 1.2s）再发第一个请求**：切组瞬间 KPA 正在加载 rig、参数流刷满链路，此时 300ms 必超时；
+- 失败按 `3s / 6s / 12s / 20s` 递增重试，超过 `perf_name_max_attempts` 后转**每分钟兜底一次**，永不彻底放弃；
+- 换组时**不清空**旧名字，只标成"待刷新"（界面画暗绿色），读到新名字再转亮——整行消失比暗一两秒更像服务挂了；
+- 现场想先确认固件是否响应，跑 `probe_perf_name.py`：它先做**基准检查**（读 Rig Volume / Rig Name，能区分"通道不通"和"地址不对"），再把 `0x4000` 与 `0x4B00` 两组地址全试一遍。若基准检查也失败，用 `--product 2` 再对比一次（协议文档写 Profiler 的产品字节是 `0x02`，而 libkp 用的是 `0x00`）。
+
+> **踩过的坑（v1.4.7 修正）**：v1.4.6 换组后名字会**永久消失**，必须
+> `systemctl restart` 才能找回。三个原因叠加：换组瞬间清空名字、首个请求
+> 撞上 rig 加载（300ms 超时）、`max_attempts=3` 之后彻底放弃。现在改成
+> "延迟首读 + 递增重试 + 暗色占位 + 兜底重试"，切组后约 2 秒内名字自动更新，
+> 读不到也不会消失。
+
+**字号可调**：performance 名称、Amp/Cabinet 的值都不用改代码，改 `display.font_perf_px` / `display.font_amp_px` 写死即可（`0` = 按屏高自适应）；Amp 面板高度会按字体实高自动撑开，不会压到面板边线。
+
+> **坑：配置里的 px 是"字号"，不是屏幕上的"字高"**（v1.4.7 现场踩过）。
+> `display.font_path` 默认指 `/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf`，但
+> Raspberry Pi OS **Lite 默认不装这个字体**，`_font()` 找不到文件就会回退 pygame
+> 内置的 `freesansbold`，而该字体字高只有字号的 **50%**（DejaVu 是 72%）。
+> 于是"配 32px、屏上只有 16px"，怎么调都显得小，且没有任何报错。
+> 内置字体下的实测字高（1360×768）：
+
+| 字号 | 36 | 40 | 46 | 52 | 56 |
+|---|---|---|---|---|---|
+| 内置字体字高 | 17px | 20px | 23px | 26px | 28px |
+| DejaVu 字高 | 26px | 29px | 33px | 37px | 40px |
+
+> v1.4.7 起 `renderer.py` 在首次回退时会打一条 WARNING（含换算提示），
+> `setup.sh` 也会在字体缺失时提示。想恢复"常规比例"，装一次字体即可：
+> `sudo apt-get install -y fonts-dejavu-core`——注意这会让**全屏所有文字**一起
+> 变大变细（约 +44%），布局需重新确认；只调某一行字大小时，直接按上表把字号填大。
+
+
+**② 调音页只留"准/不准"**
+
+旧版调音页有三行诊断文字（`cents -3 cents`、`HEAD: NO DEVIANCE - STROBE ONLY`）。演出时看屏幕的人只关心准不准，这些都是噪声，v1.4.5 全部删掉，改为**图形语言**：
+
+- 指示条中间画一段**绿色准音区**（半宽 `tuner_in_tune_cents`，默认 ±5 cents）；
+- 指针压进绿区：指针由暗黄转**明黄**（`color_warn_hot`，默认 `#FFD400`）并加宽到 14px、补 2px 白描边，绿区同时提亮；
+- 指针在绿区外：绿区保持半亮绿（目标窗口），指针暗黄细条；
+- 中间的白色竖线标出正中位置，`FLAT` / `SHARP` 保留。
+
+**注意判定依据是"位置"不是 cents**：本机 Head 不推送 deviance（`tuner_cents_valid` 恒 False），若按 cents 判高亮，这段逻辑永远不会触发。所以 `_draw_tuner` 用指针实际像素位置与绿区比较（`abs(marker_x - w//2) <= half`），有音分和没音分两种情况下都能亮。
+
+> 7 寸屏上"指针变绿"是错的选择：绿指针压在绿区上等于消失。v1.4.8 改成明黄 + 白描边，黄绿互为补色，缩略一眼可见。
+
+---
+
+## 5. 安装
+
+把工程目录拷到 Pi 上任意位置（例如 `/home/admin/kpa_sync`），然后一条命令：
+
+```bash
+cd ~/kpa_sync
+sudo bash setup.sh
+```
+
+脚本自动识别当前登录用户（如 `admin`）和所在目录，无需手工指定；若你就是 `pi` 用户且放在 `/home/pi/kpa_sync`，同样直接跑。
+
+脚本完成：安装运行文件（自动排除自测/开发文件）→ apt 依赖（含 `dnsmasq`）→ `.venv` + requirements → 关闭 bluetooth/avahi/cups/triggerhappy/wpa_supplicant → eth0 静态 IP → DHCP 服务器（KPA 自动拿到 `192.168.10.10`）→ `/var/log/kpa_sync/` 目录与日志权限 → systemd 服务注册并启动。**KPA 侧什么都不用设。**
+
+远程 SSH 安装（保留现有网络，不启用 DHCP）：
+
+```bash
+CONFIGURE_NETWORK=0 sudo bash setup.sh
+```
+
+常用运维：
+
+```bash
+sudo systemctl restart kpa-sync
+sudo systemctl status kpa-sync
+journalctl -u kpa-sync -n 100 --no-pager
+```
+
+**抓屏（截图）**：这台 Pi 跑的是 framebuffer 控制台，没有 X/Wayland，`scrot`、`import`、`grim` 都用不了。用自带的小工具直接读 `/dev/fb0`（纯标准库，不依赖 ffmpeg/Pillow）：
+
+```bash
+# 在 Pi 上抓一帧（服务运行中也能抓，只是 read() 一次，不写 framebuffer）
+sudo python3 ~/kpa_sync/snapshot.py -o /tmp/screen.png
+# 已抓屏 1360x768 16bpp stride=2720 -> /tmp/screen.png（12 KB）
+
+# 自动识别失败（极少见）时手填几何，值从启动日志 "framebuffer 已打开: ... WxH bpp stride=" 里抄
+sudo python3 ~/kpa_sync/snapshot.py -o /tmp/screen.png --size 1360x768 --bpp 16 --stride 2720
+```
+
+```bash
+# 在电脑上拉回来（Git Bash / PowerShell 均可，Windows 10+ 自带 OpenSSH）
+scp admin@192.168.3.26:/tmp/screen.png "H:/AI输出/screen.png"
+# PowerShell 用：scp admin@192.168.3.26:/tmp/screen.png "H:\AI输出\screen.png"
+
+# 一条命令搞定：远程抓 + 拉回
+ssh admin@192.168.3.26 "sudo python3 ~/kpa_sync/snapshot.py -o /tmp/screen.png" && \
+  scp admin@192.168.3.26:/tmp/screen.png "H:/AI输出/screen_$(date +%H%M%S).png"
+```
+
+`snapshot.py` 用 `sudo` 运行后会把 PNG 的所有者改回调用者（`SUDO_UID`），所以随后的 `scp` 不需要 sudo。若不想用 sudo，把用户加进 `video` 组也可以：`sudo usermod -aG video admin`（重新登录生效）。
+
+---
+
+## 6. 配置说明
+
+所有可变项都在 `config.yaml`，改后重启生效。重点：
+
+| 配置项 | 含义 |
+|---|---|
+| `kpa.host` / `kpa.port` | KPA 地址与 TCP 端口（默认 **5727**，libkp 发现/会话共用）；host 由 `setup.sh` 的 DHCP 固定分配，无需手改 |
+| `kpa.reconnect_interval_s` / `reconnect_max_s` | 断线退避（**5s** 起，翻倍，上限 **60s**；见 4.1 节，勿调回 2s/30s） |
+| `kpa.control_reopen_s` | 周期性重开 CBOR control link 的间隔，**0 = 关闭（必须）**；非 0 仅供受控实验 |
+| `kpa.recycle_session_s` | libkp 会话回收周期，**0 = 禁用（必须）**；非 0 会每 N 秒重建 TCP，触发 Head 固件内存断言 |
+| `kpa.disconnect_grace_s` | 链路 `disconnected` / `reconnecting` 后等待内部自愈的宽限（默认 20s），超时才重建会话 |
+| `kpa.link_iface` | 连 KPA 的网卡名（默认 **eth0**），用于读载波判断拔插网线；留空 = 禁用链路层检测，退回应用层兜底。**配错会读不到载波自动降级，不会误报** |
+| `kpa.link_poll_ms` | 载波采样周期（默认 **100ms**），同时作为事件轮询上限，保证拔线在 ~100ms 内被发现 |
+| `kpa.link_confirm_samples` | 连续 N 次读到无载波才判定拔线（默认 **2**），防 sysfs 抖动误判 |
+| `kpa.data_delay_after_s` | 拔线后多久提示 `DATA DELAY`（默认 **0.5s**，演出要求） |
+| `kpa.link_offline_after_s` | 拔线后多久切 `KPA OFFLINE`（默认 **1.0s**，演出要求） |
+| `kpa.relink_fast_window_s` / `relink_retry_s` | 插回网线后的快速重连窗口（默认 **3s**）与重试间隔（默认 **0.25s**），目标 1s 内恢复；超窗才回常规退避 |
+| `kpa.link_dead_after_s` | **兜底**：连续 N 秒收不到任何 KPA 事件即判定链路已断（默认 **30s**，须大于 `stale_after_s`）；覆盖"载波不可用"与"网线插着但 KPA 死机"两种场景，见 4.2 / 4.3 节 |
+| `kpa.mock` | `true` 时用内置模拟状态源，不上真机也能验证全链路 |
+| `kpa.performance_offset` | KPA bank 是 0-based；默认 +1 显示 Performance 1~N |
+| `kpa.tuner_hold_s` | 兼容保留项，不用于页面判断（只认 page=127/number=126） |
+| `kpa.status_poll_hz` | TUNER 页内高频读 strobe 相位的频率（默认 20Hz；只在调音页启用），决定动画流畅度 |
+| `kpa.tuner_beacon` / `tuner_beacon_lease_s` | 连接后请求 Head 推送 tuner 参数；**2026-11-28 起默认关**，A/B 已排除它是固件断言诱因，关闭可减少周期性请求 |
+| `kpa.tuner_deviance_poll_hz` / `tuner_deviance_poll_max_failures` | TUNER 页内主动读 $7C/15 的频率与连续失败上限；**默认 0 = 关闭**（Head 完全不响应该地址，音分不可用）；若固件支持可临时调高并跑 `probe_deviance_poll.py` |
+| `kpa.tuner_cents_full_scale` | deviance 偏离满量程折算的音分（近似，需实机校准） |
+| `kpa.tuner_in_tune_cents` | 调音条中间**绿色准音区**的半宽（默认 **±5 cents**）。指针进入即提亮转绿；调音页不再显示任何 cents 文字 |
+| `kpa.perf_name_enabled` / `perf_name_address` | 标题下的 performance 名称（如 `Guthrie amps`）。地址默认 **`0x4000`**（`$47` 扩展字符串，5×7bit 编码；`0x10000` 实测无应答），`0` = 关闭；读不到就整行不画，见 4.8 节 |
+| `kpa.perf_name_timeout_s` | 单次请求超时（默认 0.3s，与 libkp 内部固定 300ms 一致）。只读不写，不构成 churn |
+| `kpa.perf_name_after_bank_s` | 换组后延迟多久发第一个请求（默认 1.2s，等 KPA 加载完 rig） |
+| `kpa.perf_name_retry_s` / `perf_name_retry_max_s` / `perf_name_max_attempts` | 失败重试基数 3s，按 2 倍递增、上限 20s，递增 5 次 |
+| `kpa.perf_name_idle_retry_s` | 递增重试用完后的兜底间隔（默认 60s）；**永不放弃**，所以换组读不到也不需重启服务 |
+| `kpa.stomp_slots` | Stomp 语义 → libkp 效果槽名；amp 默认取 A 槽，按实际改 |
+| `kpa.midi_action_ttl_s` | MIDI 桥接指令有效期（默认 **1.5s**）；过期丢弃，避免重连后补执行旧踩踏把音色跳回去 |
+| `midi.enabled` | MIDI **输出**总开关，**默认 false**（桥接模式下与 G-System 的 OUT 有环路风险，且 LED 同步已证实无效）；改 `true` 恢复向 G-System 回发 CC |
+| `midi_in.enabled` | MIDI **输入**桥接开关（默认 **true**）。接线改为 G-System OUT → Pi 的 MIDI IN 后才有消息；没接也不会报错 |
+| `midi_in.channel` | 只接受该通道（默认 **10**，与 G-System 一致），0 = 不过滤 |
+| `midi_in.kpa_channel` | 透传未知 CC 时改写的目标通道（默认 **1**，即 libkp `CC_CHANNEL=0`）；`0` = 不改写。见 4.5 节 |
+| `midi_in.updown_mode` | `bank`（默认，**上一组/下一组**，整组跳 5 个 slot、保住当前 slot）/ `rig`（逐音色） |
+| `midi_in.fx_debounce_ms` | 同一效果块的重复报文去抖（默认 300ms，按槽位计）。正常踩踏间隔 ≥0.5s，不会误伤 |
+| `midi_in.passthrough_others` | 未识别 CC 是否透传（默认 true）；关掉则只有 CC48~54/PC/效果块/Tap/Tuner 生效 |
+| `midi.device_name_keyword` | USB-MIDI 端口名关键字，留空匹配第一个端口 |
+| `midi.channel` | 发送通道 1~16，必须与 G-System MIDI IN 接收通道一致（现场设为 **10**） |
+| `midi.send_program_change` | P1：Performance 变化时发 PC（program = perf-1）；与 `slot_pc_mode` 二者不可同时开 |
+| `midi.slot_pc_mode` / `slot_pc_offset` | PC 同步方案（slot 变化发 PC、不再发 slot CC）；**实测 LED 不随 PC 切换，保持 false 不要开启**（见 7.3）。offset 用于对齐 G-System 预设号 |
+| `midi.tuner_lock_cc` | P1：调音表激活时锁脚钉的 CC，0 = 禁用 |
+| `midi.slot_mode` / `slot_ccs` | 仅 `slot_pc_mode=false` 时生效：`independent`（Preset 各占一 CC，值 127/0）/ `value`（单 CC 带值 1~5）；独立模式 CC 默认 `[50,51,52,53,54]` |
+| `display.driver` | `auto`（默认，优先直接写 `/dev/fb0`，失败退回 SDL dummy）/ `fbdev` / `dummy`；无屏自测用 `dummy` |
+| `display.redraw_hz` | 心跳重绘频率（默认 **20Hz**）；状态变化会立即重绘。配合 `kpa.status_poll_hz` 决定 tuner 动画是否流畅 |
+| `display.log_fps` | 临时诊断开关：每 5 秒打印实际 fps、每 100 帧打印「单帧 / 绘制 / 提交fb」三段耗时；调完改回 `false` |
+| `kpa.knob_poll` / `knob_read_timeout_s` | 连接后主动读取四个 Amp EQ 旋钮初值（默认 true，超时 0.6s）；读不到的路不画灯 |
+| `display.amp_background` | Amp 区统一背景色（默认 `#121212`，不分区块） |
+| `display.knob_led_on` / `knob_led_off` / `knob_cap` | 旋钮 15 颗 LED 的亮色/灭色、中心旋钮帽颜色 |
+| `display.stomp_colors` | 8 个 stomp 方块各自的亮色（a/b/c/d/x/mod/delay/reverb）；关闭态自动压暗 |
+| `display.stomp_name_overrides` | 官方效果类型名 → 界面短标签，如 `Kemper Drive: Drive`；未列出则原样显示 |
+| `logging.file` | 日志文件（默认 **`/var/log/kpa_sync/kpa-sync.log`**）。**必须放在服务用户可写的目录**：轮转靠 rename，需要目录写权限；`/var/log` 归 root 0755，文件直接放进去即使 chown 过也转不动（v1.4.3 起由 `setup.sh` 建目录） |
+| `logging.max_bytes` / `backup_count` | 轮转阈值（默认 1MB / 保留 3 份）。轮转若因权限失败会自动降级为原地截断，只丢历史不刷屏 |
+| `logging.use_memory_only` | `true` 时不写 SD 卡，只输出到 journal |
+
+**刷新率说明（重要）**：渲染器直接写 `/dev/fb0`。**离屏 Surface 用与 framebuffer 完全相同的像素格式（bpp + RGBA masks）创建**，因此提交时只做一次内存整块拷贝——**没有 Python 逐像素循环**。这是关键：旧实现只在 32bpp 下走整块拷贝，16/24bpp 会退化成每帧 60 万次 Python 迭代，实测单帧高达 ~937ms（≈1fps）。现在任何位深都只做 memcpy。启动时日志会打印 framebuffer 的实际格式（如 `32bpp stride=4096 (R:ff0000 G:ff00 B:ff A:0)`）便于核对。
+
+TUNER 页内以 `kpa.status_poll_hz`（默认 20Hz）只更新 strobe 字段；完整状态映射仍是事件即时触发 + 2Hz 心跳。若仍掉帧，把 `display.log_fps` 临时设为 `true`，重启后 `journalctl -u kpa-sync -f` 会每 5 秒打印实际 fps，渲染器每 100 帧分段打印「单帧 avg/max、绘制 avg、提交fb avg」：若「提交fb」占大头，说明该屏 stride 与行宽不一致走了逐行拷贝；若「绘制」占大头，则是字体/图形填充开销。调完记得改回 `false`。
+
+**Stomp 方块与效果名**：每个方块下方的小字来自 KPA 真实状态——`libkp` 的 `Effect.type_name`（效果类型名，如 `Kemper Drive`、`Vintage Chorus`、`Graphic Equalizer`），经 `kpa.stomp_slots` 映射到 A/B/C/D/X/Mod/Dly/Rev。这是**效果类型名，不是用户在 KPA 面板上给槽位自定义的名字**（libkp 不暴露后者）；抓不到时该行留空，不影响其他显示。可用 `display.stomp_name_overrides` 把官方全名改成短标签（如 `Kemper Drive → Drive`），未列出的名字原样显示。注意 KPA Head 上有些效果类型 ID 可能不在 libkp 内置表里，此时 `type_name` 为 `None`，界面不显示小字——属正常降级。方块配色见 `display.stomp_colors`；开启态为亮描边 + 同色辉光底 + 亮字，关闭态为黑底 + 暗灰描边 + 暗字，亮暗对比明显。
+
+**Amp 区与六旋钮**：标题下方是紧凑的 Amp 面板，统一背景色不分区块。左侧显示 `AMP` / `CABINET` 名称（来自 `state.amp.name` / `state.cabinet.name`），抓不到时回退显示 Performance 名（如 `001-Edward Practice`）。右侧六个旋钮 `GAIN / BASS / MIDDLE / TREBLE / PRESENCE / VOLUME`，每个按 Kemper 实体机风格画 15 颗 LED 沿 270° 弧排布（底部缺口），亮灯从起点连续亮到当前值。参数来源：Gain=`state.amp.gain`、Rig Volume=`state.rig.volume`；Bass/Middle/Treble/Presence 无 state 字段，连接后主动读 `0x0B/4~7` 初值，之后靠 `ParamChanged` 事件实时转动。**读不到的路保持无灯**（不画假指针），旋钮下方只显示英文名、不显示数值。若你希望六个灯全部跟随，需现场确认 Head 是否响应这些 NRPN 地址（类似 deviance 的排查方式）。
+
+**实机验证记录（KPA Head + Pi 4B + 1280x720 HDMI）**：该屏 framebuffer 为 `/dev/fb0 1280x720 16bpp stride=2560 (R:f800 G:7e0 B:1f A:0)`，即标准 RGB565。修复前旧实现在此位深走 Python 逐像素循环，实测单帧 937ms / 1.1fps；改为「同格式离屏 Surface + memcpy」后，实测**单帧 7.3~7.6ms（绘制 ~4.8ms、提交fb ~2.7ms），实际重绘 17.6~19.2fps**，动画流畅。颜色掩码为标准 RGB565，无需调色。此为本机最终交付状态。
+
+启动前校验：
+
+```bash
+cd ~/kpa_sync
+python3 -c "import main; main.validate_config(main.load_config())"
+```
+
+CC 号非法（>127 / 负数 / 重复）、通道越界、缺少必需映射都会拒绝启动并在日志里明确报错。
+
+---
+
+## 7. CC 映射与 G-System 侧设置
+
+### 7.1 关键实测结论：G-System LED 不响应外部 CC
+
+默认 CC 映射已按现场 G-System 踏板设置表对齐（表里的 MIDI CC 列）。那张表是 **G-System 踩下踏板时发给 KPA 的 CC**（G-System → KPA 方向）。
+
+**实机验证结论（2026-11-27）**：Pi 反方向发同号 CC 给 G-System，**踏板 LED 不跟随**。查 TC 官方手册确认这是硬件限制而非配置问题：
+
+- G-System 的 MIDI 菜单只有 `MIDI Channel`、`Program Change In/Out`、`Prg.Map`、`SysEx ID`，**没有"收到 CC → 点亮某踏板 LED"的映射项**；
+- switch 功能表里的 `MIDI CC #0~119` 是**发送方向**（踩下时上行 0/127），不是接收；
+- MIDI 实现表虽写 `CC 0~127 Recognized`，但没有列出 CC 号到效果开关/LED 的对应关系，属固件固定行为。
+
+**因此，正常弹奏时（控制从 G-System 踏板发起）LED 本来就跟随本地踩踏**；Pi 回发 CC 只能在"直接操作 KPA 面板改状态"时想补亮 LED，这条路已确认走不通。验证脚本 `probe_led.py`（模糊匹配端口）可复现此结论。
+
+### 7.2 当前 CC 映射（仍用于 G-System → KPA 方向的参考 / 其他 MIDI 目标）
+
+| 语义 | CC | 值 | G-System 踏板 / Switch |
+|---|---|---|---|
+| 当前 Slot（1~5） | 50 / 51 / 52 / 53 / 54 | 对应路 127，其余 0（independent） | Preset1~5 / Switch 14~18 / Hold |
+| 调音表开关 | 31 | 127 = 开，0 = 关 | BOOST / Switch 11 / Hold |
+| Stomp A / B / C / D | 17 / 18 / 19 / 20 | 127 / 0 | COMP / LOOP1 / LOOP2 / LOOP3 |
+| Delay / Reverb | 27 / 29 | 127 / 0 | DELAY / REVERB |
+| X / Mod / Morph | 110 / 105 / 106 | — | G-System 无对应踏板，保留不生效 |
+
+### 7.3 让 G-System LED 跟随 KPA 状态 —— 已实测确认不可行（硬件/固件限制）
+
+先后尝试了两条路，**均实测失败**，结论是这台 G-System 的踏板 LED 无法被外部 MIDI 驱动：
+
+| 方案 | 现场结果 | 判定 |
+|---|---|---|
+| Pi 发同号 CC（17/18/27/29…） | LED 不跟 | ❌（`probe_led.py` 实测） |
+| Pi 发 PC 切预设（program 0~4） | **预设成功切到 A01~A05**，但踏板 LED 不跟 | ❌（`probe_pc.py` 实测） |
+
+PC 那一路尤其有说服力：预设能切，证明 **MIDI Channel=10、Program Change In=On、Pi→G-System 发送链路全部正确**；唯独 LED 不跟。
+
+**根因（G-System 官方手册确认）**：踏板功能设为 `MIDI CC #` 时，手册原文是"每次按下在 0 和 127 之间 toggle 并发送到 MIDI OUT"——**LED 反映的是本地踩踏的 toggle 状态**，与外部收到的任何 MIDI 无关。只有把踏板改成 `Delay On/Off`、`Loop 1 On/Off`、`Boost On/Off` 这类**内部效果开关**功能时，LED 才由内部效果状态驱动。你的踏板当前正是"MIDI CC 输出"功能，所以无论外部发 CC 还是切预设，LED 都不会跟。
+
+**因此**：
+- `midi.slot_pc_mode` 保持 **false**（默认），不要开启——开启只会让 G-System 切到错误预设而 LED 仍不变，反而造成状态误导；
+- `midi.channel=10` 保留（已验证正确，若日后改踏板功能仍需要）；
+- Pi 专注它真正有价值的部分：**屏幕显示**（真实效果名、亮暗对比、tuner、slot/rig），不再追求驱动 G-System LED。
+
+**唯一可能让 LED 跟随的方向（改动大，需谨慎）**：把 G-System 踏板功能从 `MIDI CC #` 改为对应的内部效果开关（如 DELAY 踏板改 `Delay On/Off`），LED 由内部效果状态驱动。但这会改变你现有"踩踏板 → 发 CC 控制 KPA"的控制流，需要重新配置 G-System 效果路由并备份，风险较高。若确实要做，务必先 SysEx/MIDI Backup 备份全局设置与预设，逐个踏板改，改一个验证一个。正常情况下（控制从 G-System 发起）本地踩踏时 LED 本来就会亮，大多数场景无需此改动。
+
+程序不解析文本、不能让 G-System 显示 Rig 名。
+
+验证 MIDI 是否到达（在 Pi 上）：
+
+```bash
+python3 -c "import mido; print(mido.get_output_names())"
+sudo journalctl -u kpa-sync -n 100 --no-pager | grep -i 'MIDI 端口'
+```
+
+---
+
+## 8. 本机自检（无硬件）
+
+```bash
+cd kpa_sync
+python -m unittest discover -s tests -v   # 配置校验 / 状态去重 / CC 去重 / 字段映射
+python selftest.py --seconds 8            # Mock KPA + 假 MIDI + dummy 屏幕全链路
+```
+
+`selftest.py` 会打印每次状态变更与最终发出的 CC 序列，可在没有 KPA / G-System 的情况下验证逻辑与去重。这两个文件只在开发/交付包中保留，`setup.sh` 安装到 Pi 时会自动排除，演出机上只留运行必需文件。
+
+---
+
+## 9. 验收记录（A1~A10）
+
+以下为验收项与测试方法；**实测结果需在真实 KPA Head + G-System 环境下填写**，不得用 Mock 结果代替。
+
+| 编号 | 验收项 | 测试方法 | 通过条件 | 实测结果 |
+|---|---|---|---|---|
+| A1 | 冷启动 | 断电重启，计时到屏幕显示 | ≤60s 自动进入工作状态 | 待测 |
+| A2 | 屏幕状态同步 | G-System 踩钉切 KPA 音色 | ≤1s 更新 Rig / Perf / Slot | 待测 |
+| A3 | LED 同步 | 连续快速切 10 次，间隔 ≥0.3s | 10 次全对、无残留错灯 | **不可达**：LED 由 G-System 本地踩踏驱动，外部 CC/PC 均不跟（见 7.3） |
+| A4 | Stomp 反馈 | KPA 面板手动开关 Delay | G-System 对应 LED 跟随 | **不可达**：同上，硬件/固件限制 |
+| A5 | 调音表 | KPA 打开调音表并弹音 | ≤1s 切调音界面并显示音名；绿色准音区居中，指针落入即转绿（v1.4.5 起不再显示 cents 文字） | 页面切换/音名待测；本机 Head 无 deviance，指针仅动画 |
+| A6 | 断网恢复 | 拔网线 10s 后插回 | 显示断开，≤10s 重连并全量重刷 | 待测 |
+| A7 | MIDI 断开恢复 | 拔 USB-MIDI 再插回 | ≤10s 重开端口并补发全量 CC | 待测 |
+| A8 | 进程自愈 | `sudo systemctl kill -s SIGSEGV kpa-sync` | ≤5s 自启并恢复 | 待测 |
+| A9 | 参数可配 | 改任一 CC 号或 IP 后重启 | 生效且无需改代码 | 待测 |
+| A10 | 长稳 | 连续运行 4 小时 | 内存增长 <50MB，无掉线累积、无日志爆量 | 待测 |
+
+---
+
+## 10. 现场排错清单
+
+1. `ping 192.168.10.10` —— KPA 是否拿到 DHCP 地址、同网段通不通
+2. `ethtool eth0 | grep -i speed` —— 网口协商是否正常
+3. `python3 -c "import mido; print(mido.get_output_names())"` —— USB-MIDI 是否被识别
+4. LED 不跟 —— 实测 G-System 踏板 LED 不响应外部 CC，也不随 PC 切预设变化（硬件/固件限制，见 7.3）。根因是踏板功能为"MIDI CC 输出"型，LED 只反映本地踩踏 toggle 状态。正常弹奏时 LED 由本地踩踏驱动本就会亮，属正常；不要再尝试外部 CC/PC 驱动，`slot_pc_mode` 保持 false
+5. `vcgencmd measure_temp` —— >80℃ 先改善散热
+6. `journalctl -u kpa-sync -n 100 --no-pager` —— 看错误码
+7. 调音表卡顿 —— 优先加交换机改星型拓扑
+8. 调音页没有音分数字 —— **v1.4.5 起调音页刻意不显示任何 cents 文字**（只留绿区、指针、`FLAT`/`SHARP`）。若你确实想确认固件是否给音分：停服务（`sudo systemctl stop kpa-sync`），跑 `.venv/bin/python probe_deviance_poll.py`，踩 TUNER 并弹琴 20 秒。**本机 Head 实测**：`tunerMode=[3,1,...]`（页面判断正常）、`polled_values=0`、`poll_failures=41`、strobe_phase 有变化，即固件不响应 $7C/15。属硬件限制：此时指针只做 strobe 动画并压暗，不要把 strobe 当音分；程序连续失败 20 次后会停止无效轮询。若 `polled_values` 非空，说明你的固件支持主动读取，把 `tuner_deviance_poll_hz` 调回 10 即可拿到真实音分（绿区随之生效）。
+9. 出现吉他底噪 —— 检查 Pi / 屏电源是否与音频设备共地
+10. KPA 报 `Something unexpected happened` / `_sbrk_r` / `heap_end < &stack - 44KB` 并停机 —— 先按 EXIT 恢复并 USB 备份音色；确认 `config.yaml` 里 `recycle_session_s: 0.0`、`control_reopen_s: 0`，看屏幕 `RECONN` 是否还在涨，查 `journalctl -u kpa-sync` 有无频繁的 `KPA 会话结束`。详见 4.1 节：这是连接抖动触发的 Head 固件堆泄漏，本版已从 Pi 端消除 churn 缓解；`RECONN` 仍在涨说明现场跑的不是本版或链路物理不稳（换网线/加交换机）。
+11. 拔网线后屏幕仍显示 `KPA LINKED`、插回也不恢复 —— 确认现场是 **v1.2.1 及以后**：v1.2 的 `_consume()` 卡在 `reconnecting` 分支永不返回。再确认 `config.yaml` 里 `link_iface` 指向的确实是连 KPA 的网卡（默认 `eth0`）：执行 `cat /sys/class/net/eth0/carrier`，拔线应为 `0`、插着应为 `1`；若该文件报错或不存在，说明网卡名不对或载波不可用，会降级为应用层兜底（反应变慢，见 4.2）。日志应有「网线载波丢失」→「网线恢复」成对出现。见 4.3 节。
+12. 拔插网线反应慢（超过 1~2 秒）—— 先确认跑的是 v1.3：`grep link_iface config.yaml`。再确认 `cat /sys/class/net/eth0/carrier` 在拔线瞬间确实变 `0`（个别 USB 网卡驱动不更新 carrier，此时只能用 operstate，仍不可用则退回 30s 兜底）。若载波正常但恢复慢，看日志「网线恢复」后是否紧跟 `KPA 连接异常`——那是 KPA 侧握手慢或 DHCP 未就绪，属设备侧耗时，Pi 端已做到零等待。
+13. 踩 G-System 踏板没反应（v1.4.2 桥接）—— 按顺序查：① 屏幕上应显示 `MIDI READY`（桥接模式下它指**输入**就绪）；② `journalctl -u kpa-sync | grep "MIDI 输入"`，看是否报「没有端口匹配关键字」或「无法枚举端口」，注意 Pi 上是 `python3 -c "import mido; print(mido.get_input_names())"`；③ 确认 MIDI 线方向是 **G-System 的 OUT → 线的 IN 头**（接反了完全收不到）；④ 跑 `probe_midi_in.py` 直接看有没有消息进来，能收到说明问题在桥接配置，收不到就是接线/端口问题；⑤ 收到但切不了音色，看日志有没有 `MIDI 指令 slot N 已过期（…s），丢弃`——那是当时 KPA 未连接（`midi_action_ttl_s=1.5s` 内没连上）；⑥ 只有效果块/Delay/Reverb/Tap/Tuner 没反应，先确认跑的是 **v1.4.2**（`grep -c fx_mode config.yaml` 应为 0，v1.4.1 有该行）：效果块按 CC 值下发（`value ≥ 64` 开），Tap/Tuner 走 `tap_tempo` / `tuner_mode`，都不再受通道影响；若踩了没反应而日志里有 `MIDI 指令已下发：fx ...`，说明 KPA 侧没接受这次写，用 `probe_midi_in.py` 确认该 CC 是否真的发来了（G-System 上要选中对应的 Stomp 开关且设为 Toggle 模式）；⑦ 未知 CC（音量/表情踏板）无效时把 `midi_in.kpa_channel` 在 `1` 与 `10` 之间切换对比。
+14. journal 里反复出现 `--- Logging error ---` + `PermissionError: ... '/var/log/kpa_sync.log' -> '.1'` —— 这是日志轮转没有目录写权限（见 4.7 节）。要么重跑 `sudo bash setup.sh`（会建 `/var/log/kpa_sync/` 并 chown），要么手工修：`sudo mkdir -p /var/log/kpa_sync && sudo chown admin:admin /var/log/kpa_sync && sudo mv /var/log/kpa_sync.log /var/log/kpa_sync/kpa-sync.log 2>/dev/null; sudo systemctl restart kpa-sync`，同时确认 config.yaml 的 `logging.file` 已改成 `/var/log/kpa_sync/kpa-sync.log`。v1.4.3 起即使权限再被改坏也只会降级为原地截断，不再刷屏。
+15. 标题下没有 performance 名称那一行 —— **先分清是"读不到"还是"不该有"**：`journalctl -u kpa-sync | grep Performance`。① 有 `Performance 名称：Guthrie amps` → 正常，检查是否被大字行挤掉（本版会整体下移 Amp 面板，不会重叠）；② 有 `读取 Performance 名称失败（$47 @0x4000）` → 先跑 `.venv/bin/python probe_perf_name.py`：它先做基准检查（Rig Volume / Rig Name 能不能读），基准也失败就试 `--product 2`；基准通过而 `0x4000` 超时，说明该固件不提供 performance 名称，把 `kpa.perf_name_enabled` 设为 `false`（界面不显示这一行、也不再有重试日志）；③ 什么都没打印 → 当前组的 `perf` 还是 0（KPA 位置未知）或 `perf_name_address: 0`。注意这一行缺失**不影响任何控制**，只是少一行字。
+
+---
+
+## 11. 风险与边界（不得承诺超出范围的能力）
+
+1. **私有协议风险**：KPA TCP 状态协议无官方文档，是社区逆向成果。KPA 固件大版本升级可能导致协议失效；程序只做降级与提示。
+2. **KPA Head 兼容性**：上游 libkp 只在 Profiler Player 14.2.1 上验证，Head 部分字段可能缺失或频率低。已实测 Head 不推送 deviance；即使发 beacon + 主动请求，也不保证所有固件都返回有效值。音分不可用时不伪造读数，只能显示音名 + strobe 动画。**另**：Head 14.2.2 存在连接抖动触发的堆内存泄漏（见 4.1 节），本版只能从 Pi 端消除 churn 来缓解，无法修复设备固件；该问题需 Kemper 官方固件更新才能根治。
+3. **MIDI 只是单向反馈**：只发标准 CC + 可选 PC；**实测 G-System 踏板 LED 既不响应外部 CC，也不随 PC 切预设变化**（手册确认：踏板为 MIDI CC 功能时 LED 只跟本地踩踏 toggle，见 7.3）。这是硬件/固件限制，非配置问题。正常弹奏时 LED 由本地踩踏驱动本就会亮；Pi 的 CC/PC 输出对 LED 无效果，仅保留不启用。G-System 不能显示文本。
+4. **网络抖动**：直连有丢包风险，备选方案是加交换机；代码有断流检测与恢复后全量重刷。
+5. **供电与地环路是硬件问题**：代码无法解决，见第 2 节红线。
+6. **性能取舍**：优先稳定性与状态一致性，允许 50~200ms 级状态滞后，但不允许 LED 长期与实际不符。
+7. **不能做的事**：不能替代 G-System 主控；不能反向控制 KPA 音色参数（P2 未立项）；不能输出音频。
+
+---
+
+## 12. 交付物
+
+- `main.py` / `state.py` / `kpa_client.py` / `midi_in.py` / `midi_out.py` / `renderer.py`
+- `config.yaml`（完整注释样例）、`requirements.txt`
+- `setup.sh`（默认含 DHCP 服务器配置）、`kpa-sync.service`
+- `tests/test_core.py`、`selftest.py`
+- `probe_tuner.py`（页面开关探测）、`probe_deviance.py`（推送探测）、`probe_deviance_poll.py`（beacon + 主动读取验证）
+- `probe_led.py`（G-System LED 是否响应外部 CC 验证）、`probe_pc.py`（G-System 是否响应 PC 切预设验证）
+- `probe_midi_in.py`（监听 G-System 发来的 CC/PC，抓出踩踏映射；桥接功能上线前先跑它）
+- `probe_perf_name.py`（探测 performance 名称地址：基准检查 + `0x4000`/`0x4B00` 两组地址全试，`--product 2` 可换产品字节对比）
+- `snapshot.py`（无 X 环境下的抓屏工具：直接读 /dev/fb0 编码成 PNG，纯标准库）
+- 本 README（含排错清单与验收表）
+
+> 注：需求书中部分背景内容由豆包 AI 生成；本实现基于 libkp 0.3.0 的公开 Python API 编写。
