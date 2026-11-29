@@ -42,6 +42,12 @@ try:
         from libkp.params import EFFECT_SLOT_NAMES as _EFFECT_SLOT_NAMES
     except Exception:
         _EFFECT_SLOT_NAMES = ()
+    try:                       # 槽名 -> 页码（A=50 … REV=61），轮询对账要用
+        from libkp.params import EFFECT_SLOTS as _EFFECT_SLOTS
+        from libkp.params import EFFECT_PARAM_STATE as _EFFECT_PARAM_STATE
+    except Exception:
+        _EFFECT_SLOTS = ()
+        _EFFECT_PARAM_STATE = 3
     _LIBKP_IMPORT_ERROR = None
 except Exception as exc:                       # 未安装 libkp 时仍可启动并给出明确提示
     DeviceModel = None
@@ -60,6 +66,8 @@ except Exception as exc:                       # 未安装 libkp 时仍可启动
     TunerDeviance = ()
     SessionRecycled = None
     _EFFECT_SLOT_NAMES = ()
+    _EFFECT_SLOTS = ()
+    _EFFECT_PARAM_STATE = 3
     _LIBKP_IMPORT_ERROR = exc
 
 # KPA 调音表页面开关的真实状态位（现场实测确认）：
@@ -249,6 +257,19 @@ class KpaClient:
         # 这条诊断：值真的翻转时打一行 WARNING，在 KPA 面板上手动开关一次即可验证。
         # 不参与控制逻辑，纯观测。
         self._last_device_stomp: dict[str, bool] = {}
+        # 槽名 -> 页码。轮询对账要用：$41 读 page/3 就是该槽的开关状态。
+        self._stomp_pages: dict[str, int] = {
+            str(name).upper(): int(page) for name, page in (_EFFECT_SLOTS or ())
+        }
+        # 已经就"本地写入迟迟没被设备确认"告警过的槽，避免每 0.5s 刷一行。
+        self._stomp_local_warned: set[str] = set()
+        # 每个槽最近一次"踩踏指令"的序号。回读确认睡 1.0~1.6s 才落地，而现场
+        # 连踩同一槽的间隔只有 0.5s 左右：确认醒来时读到的是**后一条**指令的
+        # 结果，却拿去和**前一条**的期望值比，会把正常的连踩报成"写入未生效"。
+        # 2026-11-29 22:44 那次日志里所有"踏板指令可能丢了"都是这么来的。
+        # 序号不匹配 = 已被新指令接管，本次确认静默作废。
+        self._stomp_cmd_tick = 0
+        self._stomp_cmd_seq: dict[str, int] = {}
         self._slot_semantics = {
             str(slot): str(sem)
             for sem, slot in (self.cfg.get("stomp_slots") or {}).items()
@@ -267,6 +288,9 @@ class KpaClient:
         self._stomp_local.clear()
         self._stomp_local_ts.clear()
         self._last_device_stomp.clear()
+        self._stomp_local_warned.clear()
+        # 在途的回读确认一并作废：它们读的是新音色的槽，比旧音色的期望值只会误报。
+        self._stomp_cmd_seq.clear()
 
     def submit(self, kind: str, arg=None) -> bool:
         """线程安全地投递一条 MIDI 动作（供 MidiBridge 调用）。
@@ -814,15 +838,32 @@ class KpaClient:
                     # 立刻回显：不依赖设备回推（2026-11-29 现场：音色变了、方块不动）
                     self._stomp_local[slot] = on
                     self._stomp_local_ts[slot] = time.monotonic()
+                    self._stomp_cmd_tick += 1
+                    seq = self._stomp_cmd_tick
+                    self._stomp_cmd_seq[slot] = seq
                     semantic = self._slot_semantics.get(slot)
                     if semantic:
                         self.on_state({"stomps": {semantic: on}})
+                    # 逐个踩踏留痕（WARNING 级：现场日志级别是 WARNING）。
+                    # 2026-11-29 排练：KPA 收到了、屏幕不动。若踩下后这里没有
+                    # 这行，说明命令走的是透传分支（没经过本函数），跟推送无关；
+                    # 有这行而屏幕仍不动，才是渲染/推送的事。一次踩踏即可分辨。
+                    if bool(self.cfg.get("stomp_trace", True)):
+                        log.warning("效果块指令：%s → %s（本地回显 %s=%s，semantic=%s）",
+                                    slot, "开" if on else "关", slot, on, semantic or "无映射")
+                    # 回读确认：推送断了的时候，这一步是屏幕唯一的校正手段。
+                    self._spawn_stomp_confirm(model, slot, on, seq)
                     self._spawn_fx_diag(model, slot, on, prev)
                 elif kind == "tap":
                     await model.tap_tempo()
                 elif kind == "tuner":
                     await model.tuner_mode(bool(arg))
                 elif kind == "raw":
+                    # 透传意味着"桥接不认识这个 CC"，也就不会有本地回显，
+                    # 屏幕只能等设备推送。踩下后出现这行 = 命令有效但屏幕不会跟。
+                    if bool(self.cfg.get("stomp_trace", True)):
+                        log.warning("透传原始 CC：%s（未经效果块映射，屏幕不会主动回显）",
+                                    bytes(arg).hex(" "))
                     await model.send_raw(bytes(arg))
                 else:
                     log.debug("未知 MIDI 指令 %s，忽略", kind)
@@ -834,6 +875,206 @@ class KpaClient:
                 # 未连接、目标越界、地址被拒等都在这里吞掉：踩踏不该让会话退出。
                 log.warning("MIDI 指令 %s %s 失败: %s: %s",
                             kind, arg, type(exc).__name__, exc)
+
+    # ------------------------------------------------------------------
+    # 效果块状态轮询对账
+    # ------------------------------------------------------------------
+    #
+    # 2026-11-29 排练现场：换了几个音色之后，A~REV 八个方块不再跟屏幕同步，
+    # 而换音色、slot、tuner、tap 全都正常。tuner/tap 正常说明事件流没断，
+    # 差别在于那些方块的内容全靠"设备主动推 EffectChanged"，而推可能会停。
+    #
+    # `_map` 读的是 libkp 的本地快照，不是设备。一旦设备不再推，快照就冻在
+    # 最后一次的值上，屏幕随之冻住——而且不会报错，因为"没变化"和"没收到"
+    # 在快照里长得一模一样。所以不能只靠推送，必须能主动去问。
+    #
+    # `$41` 请求 page×128+3 就是这个槽的开关（page: A=50 … REV=61）。
+    # 应答本身会把值折进快照（libkp 的 request_param 文档明确写 "The reply
+    # also folds into the tree"），所以一次读请求同时完成两件事：
+    #   1) 拿到设备真值；2) 修好被冻住的快照。
+    # 这也让它能治愈另一种可能：换 rig 后快照里该槽被清成 None/空。
+    def _stomp_page(self, slot: str) -> int | None:
+        return self._stomp_pages.get(str(slot).upper())
+
+    async def _read_stomp(self, model, slot: str) -> bool | None:
+        """主动读一个效果槽的开关状态；失败返回 None（绝不猜）。"""
+        page = self._stomp_page(slot)
+        if page is None:
+            return None
+        timeout = max(0.1, float(self.cfg.get("stomp_poll_timeout_s", 0.4)))
+        try:
+            value = await asyncio.wait_for(
+                model.request_param(page, _EFFECT_PARAM_STATE), timeout=timeout
+            )
+            return int(value) != 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("读取效果块 %s 状态失败: %s: %s", slot, type(exc).__name__, exc)
+            return None
+
+    async def _reconcile_stomps_once(self, model) -> tuple[dict, bool]:
+        """跑一轮对账，返回 (漂移表, 是否读通)。
+
+        漂移表形如 {"dly": (快照值, 设备值)}；读通 = 本轮至少有一次读请求成功
+        （或全部槽都因刚写过而跳过）。调用方用第二个值区分"没有漂移"和
+        "压根没读到"——这两件事在返回值上长得一样，但含义完全相反。
+
+        设计要点：
+          - **跳过刚写过的槽**（本地回显还在有效期内）。此刻设备可能尚未
+            处理完这次写入，抢着问会读到旧值，把屏幕打回原状态——那是自伤。
+          - 第一个槽失败就结束本轮：请求通道只有一条，设备不应答时（例如
+            正在换 rig）继续问剩下 7 个只是排队等超时，会拖慢事件处理。
+          - 应答即权威：读到值就交还本地回显的控制权，屏幕以设备为准。
+        """
+        slots = self.cfg.get("stomp_slots") or {}
+        if not slots or not self._stomp_pages:
+            return {}, False
+        hold = max(0.5, float(self.cfg.get("stomp_echo_hold_s", 3.0)))
+        now = time.monotonic()
+        drift: dict = {}
+        read_ok = True
+        for semantic, slot_name in slots.items():
+            slot = str(slot_name)
+            ts = self._stomp_local_ts.get(slot)
+            if ts is not None and (now - ts) < hold:
+                continue                      # 自己刚写过，别抢
+            if ts is not None:
+                # 回显已过期：这次读到的才是真值，先交还控制权再问。
+                self._stomp_local.pop(slot, None)
+                self._stomp_local_ts.pop(slot, None)
+                self._stomp_local_warned.discard(slot)
+            before = None
+            try:
+                snap = model.state()
+                eff = snap.effect(slot) if hasattr(snap, "effect") else None
+                before = None if eff is None else getattr(eff, "on", None)
+            except Exception:
+                before = None
+            got = await self._read_stomp(model, slot)
+            if got is None:
+                read_ok = False
+                break                         # 设备不应答：本轮到此为止
+            if before is None:
+                continue                      # 快照原本没有这个槽，无从比较
+            if bool(before) != bool(got):
+                drift[str(semantic)] = (bool(before), bool(got))
+        return drift, read_ok
+
+    async def _stomp_reconcile_loop(self, model) -> None:
+        """定期对账，把"设备不再推、屏幕冻住"这一类问题自愈掉。"""
+        interval = float(self.cfg.get("stomp_poll_s", 4.0) or 0)
+        if interval <= 0:
+            return
+        if not self._stomp_pages:
+            log.warning("libkp 未导出效果槽页码，效果块轮询对账已关闭")
+            return
+        log.info("效果块轮询对账已启用：每 %.1fs 主动读一次设备（8 个槽），"
+                 "设备停止推送时由它兜底", interval)
+        base_interval = interval
+        fails = 0
+        while not self._stop.is_set():
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+            if self._tuner_mode_open:
+                continue                      # 调音页不显示主界面，把请求通道让出去
+            try:
+                drift, read_ok = await self._reconcile_stomps_once(model)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("效果块对账异常: %s: %s", type(exc).__name__, exc)
+                continue
+            if drift:
+                fails = 0
+                interval = base_interval
+                log.warning("效果块对账：设备值与本地快照不一致 %s —— 设备推送已中断，"
+                            "已按设备值刷新屏幕（自动纠正，不是你操作错了）",
+                            {k: f"{a}→{b}" for k, (a, b) in drift.items()})
+                try:
+                    self.on_state(self._map(model.state()))
+                except Exception as exc:
+                    log.debug("对账后刷新状态失败: %s: %s", type(exc).__name__, exc)
+            elif read_ok:
+                fails = 0
+                interval = base_interval
+            else:
+                # 读不通多半是暂时的（刚建连的 burst、换 rig 正在加载）。
+                # 退避但**永不放弃**：一旦放弃，设备后来又"不说话"，屏幕就又冻住了。
+                fails += 1
+                if fails in (3, 8):
+                    interval = min(base_interval * (4 if fails == 3 else 15), 60.0)
+                    log.warning("效果块轮询连续 %d 轮无应答（设备忙或读请求不被支持）："
+                                "间隔退到 %.0fs 继续尝试", fails, interval)
+
+    def _spawn_stomp_confirm(self, model, slot: str, want: bool, seq: int = 0) -> None:
+        """写入后主动回读一次，确认这次踩踏真的落到设备上了。
+
+        有推送时这一步是冗余的（0.5s 内回推就到）；没有推送时它是唯一
+        能在一秒内把屏幕校正过来的手段，也让"踩了但没生效"能留下日志，
+        而不是让用户对着不动的方块猜。
+
+        **seq 校验是这个函数的关键。** 它会睡 1.0~1.6s，而现场连踩同一槽
+        只要 0.5s：醒来时设备反映的是后一条指令，若拿它比前一条的期望值，
+        就会把正常的连踩全部报成"写入未生效"。所以每次踩踏带一个递增序号，
+        比对前先确认"这个槽最近一次指令还是我这条"，否则静默作废。
+        """
+        delay = float(self.cfg.get("stomp_confirm_s", 1.0) or 0)
+        if delay <= 0:
+            return
+
+        def _superseded() -> bool:
+            # 槽丢了序号（换 rig 时清空）也算作废：那条确认读的是新音色的槽，
+            # 拿去比旧音色的期望值只会误报。
+            return bool(seq) and self._stomp_cmd_seq.get(slot) != seq
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(delay)
+                if _superseded():
+                    return                    # 期间又踩了同一槽，本条期望已过期
+                # 快照已等于期望值：要么设备已经推回来了，要么本来就是这值
+                # （写入幂等，结果相同）。两种情况都不必再占用单线程的请求通道。
+                got = None
+                try:
+                    eff = model.state().effect(slot)
+                    dev = None if eff is None else getattr(eff, "on", None)
+                    if dev is not None and bool(dev) == bool(want):
+                        got = want
+                except Exception:
+                    got = None
+                if got is None:
+                    got = await self._read_stomp(model, slot)
+                    if got is None:
+                        return
+                    if got != want:
+                        # 再给设备一次机会：换 rig 时写入可能被延后处理。
+                        await asyncio.sleep(max(0.0, float(self.cfg.get("stomp_confirm_retry_s", 0.6) or 0)))
+                        if _superseded():
+                            return            # 复读等待期间又被踩了一次，判据同样作废
+                        again = await self._read_stomp(model, slot)
+                        if again is None or again == want:
+                            return
+                        log.warning("效果块 %s 写入未生效：想要 %s，设备回读 %s（踏板指令可能丢了）",
+                                    slot, want, again)
+                        got = again
+                # 读到真值就交还控制权，本地回显不再参与显示。
+                self._stomp_local.pop(slot, None)
+                self._stomp_local_ts.pop(slot, None)
+                self._stomp_local_warned.discard(slot)
+                semantic = self._slot_semantics.get(slot)
+                if semantic:
+                    self.on_state({"stomps": {semantic: bool(got)}})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("效果块写入回读失败: %s: %s", type(exc).__name__, exc)
+
+        task = asyncio.create_task(_run())
+        self._diag_tasks.add(task)
+        task.add_done_callback(self._diag_tasks.discard)
 
     # ------------------------------------------------------------------
     def _spawn_fx_diag(self, model, slot: str, want: bool, prev=None) -> None:
@@ -926,6 +1167,11 @@ class KpaClient:
         poll_task = None
         if float(self.cfg.get("tuner_deviance_poll_hz", 10) or 0) > 0:
             poll_task = asyncio.create_task(self._deviance_poll_loop(model))
+        # 效果块对账：设备可能中途停止推送效果状态（2026-11-29 排练现场），
+        # 靠这个循环主动去问，屏幕不会长期冻在旧值上。
+        stomp_task = None
+        if float(self.cfg.get("stomp_poll_s", 4.0) or 0) > 0:
+            stomp_task = asyncio.create_task(self._stomp_reconcile_loop(model))
 
         status_hz = float(self.cfg.get("status_poll_hz", 20) or 0)
         status_interval = 1.0 / max(min(status_hz, 50.0), 1.0) if status_hz > 0 else 0.5
@@ -1036,12 +1282,26 @@ class KpaClient:
                         self._deviance_source = "event"
                     if isinstance(event, MorphButton):
                         self._morph_on = bool(getattr(event, "on", False))
-                    # 设备主动报某槽 Type/On/Mix 变了（用户拧面板，或它确实回推了我们的写入）：
-                    # 以设备为准，丢掉该槽的本地回显，免得屏幕永远停在旧指令上。
+                    # 设备主动报某槽 Type/On/Mix 变了（面板操作，或它回推我们的写入）。
+                    # 注意：**不能无条件丢掉本地回显**。设备在推送不稳定时可能先重发
+                    # 一条旧值，那一下会把刚点亮的方块立刻打回旧状态——现场看着就是
+                    # "踩了没反应"。只有快照真的和本地一致时才交还，其余交给回读
+                    # （_spawn_stomp_confirm / 轮询对账）去设备上确认真值。
                     if isinstance(event, EffectChanged):
                         idx = int(getattr(event, "slot", -1) or -1)
                         if 0 <= idx < len(_EFFECT_SLOT_NAMES):
-                            self._stomp_local.pop(str(_EFFECT_SLOT_NAMES[idx]), None)
+                            key = str(_EFFECT_SLOT_NAMES[idx])
+                            local_v = self._stomp_local.get(key)
+                            if local_v is not None:
+                                try:
+                                    eff = model.state().effect(key)
+                                    dev_v = None if eff is None else getattr(eff, "on", None)
+                                except Exception:
+                                    dev_v = None
+                                if dev_v is not None and bool(dev_v) == bool(local_v):
+                                    self._stomp_local.pop(key, None)
+                                    self._stomp_local_ts.pop(key, None)
+                                    self._stomp_local_warned.discard(key)
                     # TAP 拍灯：设备在 FAST 块里推的拍脉冲。轻量事件，单独推送，
                     # 不陪着跑一次完整 _map（每拍都查 8 个 effect 槽纯属浪费）。
                     if isinstance(event, BeatPulse):
@@ -1164,7 +1424,7 @@ class KpaClient:
                         log.error("映射 KPA 状态失败: %s: %s", type(exc).__name__, exc)
                         self.on_state({"conn_ok": False, "error_code": "E_KPA_MAP"})
         finally:
-            for task in (poll_task, knob_task, self._perf_name_task):
+            for task in (poll_task, knob_task, self._perf_name_task, stomp_task):
                 if task is None:
                     continue
                 task.cancel()
@@ -1229,10 +1489,18 @@ class KpaClient:
         out["perf"] = (int(bank) + offset) if bank is not None else 0
         out["slot"] = (int(slot0) + 1) if slot0 is not None else 0
         # 换 rig 就丢掉效果块回显：新音色的块状态由设备决定，旧回显会画错。
-        perf_slot = (int(out["perf"]), int(out["slot"]))
-        if perf_slot != self._last_perf_slot:
-            self._last_perf_slot = perf_slot
-            self._forget_fx()
+        # 只在**换到另一个确定的 rig** 时清：设备瞬时读不到 bank/slot 时会给出
+        # 0（未知），若把这种抖动也当成换 rig，每次抖动都会抹掉刚点亮的方块，
+        # 表现就是"踩了踏板屏幕没反应"。
+        perf_v = int(out["perf"])
+        slot_v = int(out["slot"])
+        if perf_v > 0 and slot_v > 0:
+            perf_slot = (perf_v, slot_v)
+            if perf_slot != self._last_perf_slot:
+                if self._last_perf_slot != (-1, -1) and bool(self.cfg.get("stomp_trace", True)):
+                    log.warning("换 rig（%s → %s），丢弃效果块本地回显", self._last_perf_slot, perf_slot)
+                self._last_perf_slot = perf_slot
+                self._forget_fx()
 
         tuner = getattr(snap, "tuner", None)
         note = getattr(tuner, "note", None) if tuner is not None else None
@@ -1325,15 +1593,22 @@ class KpaClient:
                     # 设备已对齐：交还控制权（这一步是"面板手动改动也能跟"的关键）
                     self._stomp_local.pop(str(slot_name), None)
                     self._stomp_local_ts.pop(str(slot_name), None)
+                    self._stomp_local_warned.discard(str(slot_name))
                     local = None
                 else:
                     _ts = self._stomp_local_ts.get(str(slot_name))
                     if _ts is not None and (now - _ts) > echo_hold:
-                        log.warning("效果块 %s 本地回显 %.1fs 未被设备接受（设备=%s，本地=%s），"
-                                    "交还设备值", slot_name, echo_hold, device_on, local)
-                        self._stomp_local.pop(str(slot_name), None)
-                        self._stomp_local_ts.pop(str(slot_name), None)
-                        local = None
+                        # 超时仍不对齐 —— **不要**退回快照里的"设备值"。
+                        # 2026-11-29 排练事故：设备停止推送后快照冻在旧值，
+                        # 一 revert 就等于把方块弹回旧状态，表现正是"踩了不跟"。
+                        # 现在改为继续按本地显示，并由轮询对账去设备上问真值：
+                        # 设备若不认这次写入，对账会在几秒内把它纠正回来。
+                        key = str(slot_name)
+                        if key not in self._stomp_local_warned:
+                            self._stomp_local_warned.add(key)
+                            log.warning("效果块 %s 写入后 %.1fs 设备快照仍未更新"
+                                        "（快照=%s，本地=%s）：先按本地显示，等轮询对账裁决",
+                                        slot_name, echo_hold, device_on, local)
             stomps[str(semantic)] = local if local is not None else device_on
         if stomps:
             out["stomps"] = stomps

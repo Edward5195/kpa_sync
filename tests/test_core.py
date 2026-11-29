@@ -1750,7 +1750,8 @@ class StompEchoTests(unittest.TestCase):
     """
 
     def _client(self, **overrides):
-        base = dict(app_main.load_config(CONFIG_PATH)["kpa"], stomp_echo_diag=False)
+        base = dict(app_main.load_config(CONFIG_PATH)["kpa"], stomp_echo_diag=False,
+                    stomp_confirm_s=0, stomp_poll_s=0)
         base.update(overrides)
         return kpa_client.KpaClient({"kpa": base}, AppState(), lambda _x: None)
 
@@ -1863,18 +1864,22 @@ class StompEchoTests(unittest.TestCase):
         self.assertTrue(out["stomps"]["a"])
         self.assertNotIn("A", client._stomp_local, "设备已对齐，local 必须交还")
 
-    def test_local_echo_expires_when_device_never_agrees(self):
-        """设备始终不接受写入 → 超时交还，屏幕改为显示设备真实值。
+    def test_local_echo_survives_when_snapshot_frozen(self):
+        """设备推送停了、快照冻在旧值：**不许**把方块退回旧状态。
 
-        宁可显示设备的真实状态，也不要长期显示一个假的亮灯。
+        2026-11-29 排练现场：KPA 收到并执行了效果块开关，屏幕却不动。
+        旧写法在 3s 后"交还设备值"，而设备值正是那个冻住的旧值——于是
+        每踩一下方块闪一下又灭回去，看起来就是"屏幕没反应"。现在改为
+        继续按本地显示，由轮询对账去设备上问真值来裁决。
         """
         client = self._client()
         client._map(self._snap_on(False))
         client._stomp_local["A"] = True
         client._stomp_local_ts["A"] = time.monotonic() - 999   # 远超 echo_hold(3s)
-        out = client._map(self._snap_on(False))    # 设备仍是 False
-        self.assertFalse(out["stomps"]["a"])
-        self.assertNotIn("A", client._stomp_local)
+        out = client._map(self._snap_on(False))    # 快照仍旧是 False
+        self.assertTrue(out["stomps"]["a"], "快照冻住时必须保持本地值，否则踩了不跟")
+        self.assertIn("A", client._stomp_local, "等轮询对账裁决，不能提前交还")
+        self.assertIn("A", client._stomp_local_warned, "超时只告警一次，别每 0.5s 刷一行")
 
     def test_rig_change_drops_local_echo(self):
         class Rig:
@@ -1898,6 +1903,166 @@ class StompEchoTests(unittest.TestCase):
         client._map(snap(1))
         self.assertEqual(client._stomp_local, {},
                          "换 rig 后旧音色的块状态必须作废，否则会把上一首的灯带过来")
+
+
+class StompReconcileTests(unittest.TestCase):
+    """效果块轮询对账（v1.5.4）。
+
+    `_map` 读的是 libkp 本地快照，不是设备。设备一旦停止推 EffectChanged，
+    快照就冻在最后一次的值上，屏幕随之冻住，而且不报错——"没变化"和
+    "没收到"在快照里长得一样。只能主动去问：$41 读 page×128+3。
+    """
+
+    PAGE_A = 50          # libkp EFFECT_SLOTS: A=50 … REV=61
+    STATE_NUM = 3
+
+    def _client(self, **overrides):
+        base = dict(app_main.load_config(CONFIG_PATH)["kpa"], stomp_echo_diag=False,
+                    stomp_confirm_s=0, stomp_poll_s=0)
+        base.update(overrides)
+        return kpa_client.KpaClient({"kpa": base}, AppState(), lambda _x: None)
+
+    class _Model:
+        def __init__(self, snap, answers=None, raises=False):
+            self._snap = snap
+            self.answers = answers or {}
+            self.raises = raises
+            self.calls = []
+
+        def state(self):
+            return self._snap
+
+        async def request_param(self, page, number):
+            self.calls.append((page, number))
+            if self.raises:
+                raise RuntimeError("RequestTimeoutError")
+            return self.answers.get(page, 0)
+
+    def _snap(self, a_on):
+        class Eff:
+            type_name = "Legacy Delay"
+            is_empty = False
+
+            def __init__(self, on):
+                self.on = on
+
+        class Rig:
+            name = "Crunch"
+            volume = None
+            tempo_bpm = 120
+
+        class Snap:
+            rig = Rig()
+            current_bank = 0
+            current_rig_slot = 0
+
+            def effect(self, slot):
+                return Eff(a_on) if str(slot).upper() == "A" else None
+        return Snap()
+
+    def test_reconcile_detects_frozen_snapshot(self):
+        """快照说 True、设备回读 False → 必须报漂移并按设备刷新。"""
+        client = self._client()
+        model = self._Model(self._snap(True), answers={self.PAGE_A: 0})
+        drift, ok = asyncio.run(client._reconcile_stomps_once(model))
+        self.assertTrue(ok)
+        self.assertEqual(drift, {"a": (True, False)})
+
+    def test_reconcile_skips_fresh_local_echo(self):
+        """刚踩下去的槽不许抢读：设备可能还没处理完，读到旧值会把屏幕打回去。"""
+        client = self._client()
+        client._stomp_local["A"] = True
+        client._stomp_local_ts["A"] = time.monotonic()
+        model = self._Model(self._snap(False), answers={self.PAGE_A: 1})
+        drift, ok = asyncio.run(client._reconcile_stomps_once(model))
+        self.assertEqual(drift, {})
+        self.assertTrue(ok)
+        self.assertNotIn((self.PAGE_A, self.STATE_NUM), model.calls,
+                         "本地回显有效期内不该去问设备")
+
+    def test_reconcile_reports_unreadable_device(self):
+        """设备不应答 → read_ok=False（与"没有漂移"必须区分开）。"""
+        client = self._client()
+        model = self._Model(self._snap(True), raises=True)
+        drift, ok = asyncio.run(client._reconcile_stomps_once(model))
+        self.assertEqual(drift, {})
+        self.assertFalse(ok, "读不通不能当成「一切正常」")
+
+    def test_confirm_hands_back_device_value_when_write_lost(self):
+        """写入没生效（设备回读仍是旧值）→ 以设备为准，并交还本地回显。"""
+        async def run_case():
+            client = self._client(stomp_confirm_s=0.01, stomp_confirm_retry_s=0.01)
+            seen = []
+            client.on_state = lambda d: seen.append(d)
+            client._stomp_local["A"] = True
+            client._stomp_local_ts["A"] = time.monotonic()
+            client._spawn_stomp_confirm(
+                self._Model(self._snap(False), answers={self.PAGE_A: 0}), "A", True)
+            await asyncio.sleep(0.3)
+            return client, seen
+
+        client, seen = asyncio.run(run_case())
+        self.assertNotIn("A", client._stomp_local, "回读到真值后必须交还")
+        self.assertIn({"stomps": {"a": False}}, seen)
+
+    def test_confirm_keeps_state_when_write_landed(self):
+        """设备回读等于刚写的值 → 正常交还，屏幕保持亮着。"""
+        async def run_case():
+            client = self._client(stomp_confirm_s=0.01, stomp_confirm_retry_s=0.01)
+            seen = []
+            client.on_state = lambda d: seen.append(d)
+            client._stomp_local["A"] = True
+            client._stomp_local_ts["A"] = time.monotonic()
+            client._spawn_stomp_confirm(
+                self._Model(self._snap(True), answers={self.PAGE_A: 1}), "A", True)
+            await asyncio.sleep(0.3)
+            return client, seen
+
+        client, seen = asyncio.run(run_case())
+        self.assertNotIn("A", client._stomp_local)
+        self.assertIn({"stomps": {"a": True}}, seen)
+
+    def test_confirm_is_void_when_same_slot_restomped(self):
+        """连踩同一槽：先那条的确认必须静默作废，不许报"指令丢了"。
+
+        2026-11-29 22:44 排练日志里每一条"写入未生效"都是这个时序：
+        确认睡 1.0~1.6s 才落地，而两次踩踏间隔只有 0.5s，读回的是后一条
+        指令的结果，却拿它比前一条的期望值 —— 正常连踩被报成丢指令。
+        """
+        async def run_case():
+            client = self._client(stomp_confirm_s=0.01, stomp_confirm_retry_s=0.01)
+            seen = []
+            client.on_state = lambda d: seen.append(d)
+            client._stomp_local["A"] = True
+            client._stomp_local_ts["A"] = time.monotonic()
+            client._stomp_cmd_seq["A"] = 1
+            model = self._Model(self._snap(False), answers={self.PAGE_A: 0})
+            with self.assertNoLogs("kpa_client", level="WARNING"):
+                client._spawn_stomp_confirm(model, "A", True, 1)
+                client._stomp_cmd_seq["A"] = 2       # 期间又踩了一脚
+                await asyncio.sleep(0.3)
+            return client, seen, model
+
+        client, seen, model = asyncio.run(run_case())
+        self.assertEqual(seen, [], "作废的确认不许改屏幕")
+        self.assertIn("A", client._stomp_local, "也不许丢掉新指令的本地回显")
+        self.assertEqual(model.calls, [], "既然已作废，就不该再去读设备")
+
+    def test_confirm_skips_request_when_snapshot_already_agrees(self):
+        """设备已推回（快照 == 期望值）→ 不再占用单线程的请求通道。"""
+        async def run_case():
+            client = self._client(stomp_confirm_s=0.01, stomp_confirm_retry_s=0.01)
+            model = self._Model(self._snap(True), answers={self.PAGE_A: 0})
+            client._stomp_local["A"] = True
+            client._stomp_local_ts["A"] = time.monotonic()
+            client._stomp_cmd_seq["A"] = 1
+            client._spawn_stomp_confirm(model, "A", True, 1)
+            await asyncio.sleep(0.2)
+            return client, model
+
+        client, model = asyncio.run(run_case())
+        self.assertEqual(model.calls, [], "快照已对齐就不该再发 $41 读请求")
+        self.assertNotIn("A", client._stomp_local, "对齐即交还控制权")
 
 
 if __name__ == "__main__":
