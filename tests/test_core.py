@@ -1514,5 +1514,391 @@ class MidiBridgeTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class RebuildBudgetTests(unittest.TestCase):
+    """会话重建节奏与"静默先探活"（v1.4.9）。
+
+    背景：2026-11-29 放一晚，RECONN 涨到 23，KPA 固件再次 _sbrk_r 断言。
+    先试过"每小时最多 4 次 + 900s 冷却"，但冷却期内设备已恢复也连不上，
+    演出不可接受，已撤掉——重连永远不被拦，只把起因（静默误判）堵住。
+    """
+
+    def _client(self, **kpa_overrides):
+        cfg = {"kpa": dict(app_main.load_config(CONFIG_PATH)["kpa"], **kpa_overrides)}
+        return kpa_client.KpaClient(cfg, AppState(), lambda _x: None)
+
+    def test_normal_backoff_when_idle(self):
+        client = self._client()
+        delay, kind = client._rebuild_decision(now=time.monotonic())
+        self.assertEqual(kind, "normal")
+        self.assertAlmostEqual(delay, client._backoff)
+
+    def test_fast_window_uses_short_retry(self):
+        client = self._client()
+        now = time.monotonic()
+        client._relink_fast_until = now + 3.0
+        delay, kind = client._rebuild_decision(now)
+        self.assertEqual(kind, "fast")
+        self.assertLessEqual(delay, 0.5)
+
+    def test_fast_window_is_capped(self):
+        client = self._client()
+        now = time.monotonic()
+        client._relink_fast_until = now + 3.0
+        client._relink_attempts = 3
+        _delay, kind = client._rebuild_decision(now)
+        self.assertEqual(kind, "normal", "快速重连试满 3 次必须回常规退避，不能无限握手")
+
+    def test_many_rebuilds_never_block_recovery(self):
+        """近一小时重建 20 次也不许冷却：设备重启后必须能立刻恢复。"""
+        client = self._client()
+        now = time.monotonic()
+        client._rebuild_times = [now - 60 * i for i in range(0, 20)]
+        delay, kind = client._rebuild_decision(now)
+        self.assertEqual(kind, "normal")
+        self.assertLessEqual(delay, client._max_backoff,
+                             "退避仍受 reconnect_max_s 约束，但绝不进入长冷却")
+
+    def test_silence_with_carrier_probes_instead_of_rebuilding(self):
+        """有载波且探活成功 → 不判死、不重建，只刷新计时。"""
+        calls = []
+
+        class SilentModel:
+            async def request_param(self, page, number):
+                calls.append((page, number))
+                return 100
+
+        client = self._client(link_dead_probe=True)
+        ok = asyncio.run(client._probe_alive(SilentModel()))
+        self.assertTrue(ok)
+        self.assertEqual(calls, [(0x04, 0x01)], "探活应读 Rig Volume $41")
+
+    def test_probe_failure_returns_false(self):
+        class DeadModel:
+            async def request_param(self, page, number):
+                raise asyncio.TimeoutError()
+
+        client = self._client()
+        self.assertFalse(asyncio.run(client._probe_alive(DeadModel())))
+
+
+class RecyclePolicyTests(unittest.TestCase):
+    """会话回收必须真的关掉（2026-11-29 一整晚 23 次握手的元凶）。
+
+    libkp 的 ConnectOptions 出厂默认是 RecyclePolicy(max_age=600)：每 10 分钟
+    主动断链重建 + 一次 46 条 burst。日志里只表现为"KPA 链路 reconnecting"，
+    与设备断流长得一模一样。
+    """
+
+    def _opts(self, **overrides):
+        cfg = {"kpa": dict(app_main.load_config(CONFIG_PATH)["kpa"], **overrides)}
+        return kpa_client.KpaClient(cfg, AppState(), lambda _x: None)._build_options()
+
+    def test_recycle_disabled_by_default(self):
+        self.assertIsNone(self._opts().recycle,
+                          "recycle=None 才是关闭；传默认值就等于每 600s 重建一次")
+
+    def test_nonzero_config_really_enables_recycle(self):
+        opts = self._opts(recycle_session_s=600.0)
+        self.assertIsNotNone(opts.recycle)
+        self.assertEqual(opts.recycle.max_age, 600.0,
+                         "显式配了非 0 值就是真的会回收，日志里不该再出现意外")
+
+    def test_sync_burst_on_by_default(self):
+        self.assertEqual(self._opts().sync, kpa_client.SyncStrategy.STREAM_BURST)
+
+
+class KeepaliveTests(unittest.TestCase):
+    """空闲保活（v1.5.1）。
+
+    现场证据：2026-11-29 整晚无人操作，重连间隔精确 600.0s、共 23 次；
+    同时 `recycle_session_s=0.0` 已确认 libkp 的 10 分钟回收没开。结论是
+    设备侧在"客户端 600s 没发过报文"之后主动掐会话。修法是定时说句话，
+    不是把会话推倒重建——重建才是固件堆只增不减的那一步。
+    """
+
+    def _client(self, **overrides):
+        cfg = {"kpa": dict(app_main.load_config(CONFIG_PATH)["kpa"], **overrides)}
+        return kpa_client.KpaClient(cfg, AppState(), lambda _x: None)
+
+    def test_keepalive_reads_param_and_sends_beacon(self):
+        calls = []
+
+        class Model:
+            async def request_param(self, page, number):
+                calls.append(("read", page, number))
+                return 100
+
+            async def send_beacon(self, init, tuner, lease_secs):
+                calls.append(("beacon", init, tuner, lease_secs))
+
+        client = self._client()
+        ok = asyncio.run(client._send_keepalive(Model()))
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ("read", 0x04, 0x01), "保活应读 Rig Volume $41")
+        self.assertEqual(calls[1][0], "beacon")
+        self.assertFalse(calls[1][1], "保活 beacon 必须是 init=False（不重开会话）")
+        self.assertFalse(calls[1][2], "空闲保活不该顺手把设备切进 tuner 推送模式")
+        self.assertEqual(client._keepalives, 1)
+
+    def test_beacon_can_be_switched_off(self):
+        calls = []
+
+        class Model:
+            async def request_param(self, page, number):
+                return 100
+
+            async def send_beacon(self, **_kw):
+                calls.append("beacon")
+
+        client = self._client(keepalive_beacon=False)
+        self.assertTrue(asyncio.run(client._send_keepalive(Model())))
+        self.assertEqual(calls, [], "keepalive_beacon=false 时只读参数，不发 beacon")
+
+    def test_failure_is_reported_but_never_raises(self):
+        class DeadModel:
+            async def request_param(self, page, number):
+                raise asyncio.TimeoutError()
+
+        client = self._client()
+        self.assertFalse(asyncio.run(client._send_keepalive(DeadModel())),
+                         "保活失败只返回 False，由 libkp 判定链路，不在这里升级成重建")
+
+    def test_beacon_error_does_not_lose_the_successful_read(self):
+        class HalfModel:
+            async def request_param(self, page, number):
+                return 100
+
+            async def send_beacon(self, **_kw):
+                raise RuntimeError("stream 写失败")
+
+        client = self._client()
+        self.assertTrue(asyncio.run(client._send_keepalive(HalfModel())),
+                        "读成功就算保活成功；beacon 失败只降级为 debug")
+
+    def test_default_interval_leaves_margin_under_device_timeout(self):
+        kpa = app_main.load_config(CONFIG_PATH)["kpa"]
+        idle = float(kpa.get("keepalive_idle_s", 0) or 0)
+        self.assertGreater(idle, 0.0, "默认必须开着，否则整晚又是每 10 分钟一次握手")
+        self.assertLessEqual(idle, 300.0,
+                             "间隔必须明显小于设备 600s 的空闲阈值，留出至少一倍余量")
+
+
+class TapLedTests(unittest.TestCase):
+    """顶部 TAP 拍灯（v1.5.2）。
+
+    灯态来源必须是设备 FAST 块的 BeatPulse：按 BPM 自己算相位，一旦中途改
+    tempo（或切到不同 BPM 的 rig）就会和 KPA 面板错拍。本地推算只作兜底，
+    而且只在**知道 BPM** 时启用——未知节拍下让灯凭空闪等于编数据。
+    """
+
+    def _lit(self, **state):
+        import renderer
+        obj = renderer.ScreenRenderer.__new__(renderer.ScreenRenderer)
+        return obj._tap_lit(state)
+
+    def test_follows_device_pulse_exactly(self):
+        now = time.monotonic()
+        self.assertTrue(self._lit(tap_beat=True, tap_ts=now, tempo_bpm=120))
+        self.assertFalse(self._lit(tap_beat=False, tap_ts=now, tempo_bpm=120),
+                         "刚收到脉冲时必须以设备给的 on/off 为准，不能自作主张补拍")
+
+    def test_falls_back_to_local_beat_when_device_goes_quiet(self):
+        stale = time.monotonic() - 10.0        # 远超 2.5 拍
+        seen = set()
+        for _ in range(40):                    # 40 × 10ms = 0.4s，覆盖 0.5s 周期的大半
+            seen.add(self._lit(tap_beat=False, tap_ts=stale, tempo_bpm=120))
+            time.sleep(0.01)
+        self.assertIn(True, seen,
+                      "设备不再推脉冲时灯还得继续闪——它是'设备正常工作'的指示，不能死")
+
+    def test_never_blinks_without_tempo(self):
+        for _ in range(5):
+            self.assertFalse(self._lit(tap_beat=False, tap_ts=0.0, tempo_bpm=0),
+                             "BPM 未知时画亮就是在编一个不存在的节拍")
+            time.sleep(0.01)
+
+    def test_map_carries_tap_fields_to_state(self):
+        client = kpa_client.KpaClient(
+            {"kpa": dict(app_main.load_config(CONFIG_PATH)["kpa"])},
+            AppState(), lambda _x: None,
+        )
+        client._beat_on = True
+        client._beat_ts = 123.0
+
+        class Rig:
+            name = "Crunch"
+            tempo_bpm = 96
+
+        class Snap:
+            rig = Rig()
+
+        out = client._map(Snap())
+        self.assertTrue(out["tap_beat"])
+        self.assertEqual(out["tap_ts"], 123.0)
+        self.assertEqual(out["tempo_bpm"], 96, "快照里的 rig.tempo_bpm 应作为兜底带出去")
+
+
+class StompEchoTests(unittest.TestCase):
+    """效果块本地回显（v1.5.3）。
+
+    现场 2026-11-29：next/prev 换组、slot1~5、tuner、tap 全部能同步，
+    唯独 A/B/C/D/X/MOD/DLY/REV 八个方块不跟。说明状态流本身是通的
+    （tap 都能同步），缺的是"效果块 on/off 不在推送里"这一项。
+
+    既然我们写下去的是确定值（不是翻转），就可以直接本地记账：
+    屏幕立刻正确，换 rig / 重连时清空，让设备值重新接管。
+    """
+
+    def _client(self, **overrides):
+        base = dict(app_main.load_config(CONFIG_PATH)["kpa"], stomp_echo_diag=False)
+        base.update(overrides)
+        return kpa_client.KpaClient({"kpa": base}, AppState(), lambda _x: None)
+
+    def test_fx_action_echoes_locally_and_pushes_state(self):
+        calls = []
+
+        class Model:
+            async def set_effect_enabled(self, slot, on):
+                calls.append(("model", slot, on))
+
+        client = self._client()
+        client.on_state = lambda d: calls.append(("state", d))
+        client._actions = asyncio.Queue()
+        client._actions.put_nowait(("fx", ("A", True), time.monotonic()))
+        asyncio.run(client._apply_actions(Model()))
+
+        self.assertEqual(calls[0], ("model", "A", True), "指令必须照旧写给设备")
+        self.assertIn(("state", {"stomps": {"a": True}}), calls,
+                      "下发后要立刻把方块点亮，不能等设备回推（它不推）")
+        self.assertTrue(client._stomp_local.get("A"))
+
+    def test_map_prefers_local_echo_over_stale_snapshot(self):
+        class Eff:
+            type_name = "Kemper Drive"
+            on = 0                    # 设备快照停在旧值
+            is_empty = False
+
+        class Rig:
+            name = "Crunch"
+            volume = None
+            tempo_bpm = 120
+
+        class Snap:
+            rig = Rig()
+            current_bank = 0
+            current_rig_slot = 0
+
+            def effect(self, slot):
+                return Eff() if str(slot).upper() == "A" else None
+
+        client = self._client()
+        client._map(Snap())           # 先让 perf/slot 基准稳定，避免被判成换 rig
+        client._stomp_local["A"] = True
+        out = client._map(Snap())
+        self.assertTrue(out["stomps"].get("a"),
+                        "设备快照 on=0 时，本地回显必须优先，否则踩了踏板方块不动")
+
+    def test_diag_verdict_rejects_undecidable_case(self):
+        """现场那条 `下发 DLY=False，0.5s 后 on=False → 已回推` 是假阳性。
+
+        下发前就是 False，设备什么也没做，快照自然还是 False。
+        没有 prev 参与比较，就等于拿"没变化"当"证据"。
+        """
+        v = kpa_client._fx_diag_verdict(False, False, False)
+        self.assertIn("无区分度", v)
+        self.assertNotIn("已回推", v)
+
+    def test_diag_verdict_detects_real_push(self):
+        """下发前 True、下发 False、之后 False，才是真回推。"""
+        v = kpa_client._fx_diag_verdict(True, False, False)
+        self.assertIn("已回推", v)
+        # 反面：设备没跟，快照仍是旧值
+        v2 = kpa_client._fx_diag_verdict(False, True, False)
+        self.assertIn("未回推", v2)
+
+    def test_forget_fx_clears_echo_and_device_observation(self):
+        client = self._client()
+        client._stomp_local["A"] = True
+        client._stomp_local_ts["A"] = time.monotonic()
+        client._last_device_stomp["A"] = True
+        client._forget_fx()
+        self.assertEqual(client._stomp_local, {})
+        self.assertEqual(client._stomp_local_ts, {})
+        self.assertEqual(client._last_device_stomp, {},
+                         "换 rig 后若留着旧的设备观测值，第一次对比会打出一堆假变化")
+
+    def _snap_on(self, on: bool):
+        class Eff:
+            type_name = "Noise Gate 4:1"
+            is_empty = False
+
+        Eff.on = on
+
+        class Rig:
+            name = "Crunch"
+            volume = None
+            tempo_bpm = 120
+
+        class Snap:
+            rig = Rig()
+            current_bank = 0
+            current_rig_slot = 0
+
+            def effect(self, slot):
+                return Eff() if str(slot).upper() == "A" else None
+        return Snap()
+
+    def test_local_echo_handed_back_once_device_agrees(self):
+        """设备回推值与 local 一致时必须删掉 local。
+
+        实测 Head 在写入后 0.5s 内必定回推（2026-11-29 17:33 日志六个槽全部
+        `已回推`）。若此时还留着 local，就会永久压住设备值 —— 后果是用户在
+        KPA 面板上手动开关效果块，屏幕再也不跟。
+        """
+        client = self._client()
+        client._map(self._snap_on(False))          # 先建立 perf/slot 基准
+        client._stomp_local["A"] = True
+        client._stomp_local_ts["A"] = time.monotonic()
+        out = client._map(self._snap_on(True))     # 设备已推成 True
+        self.assertTrue(out["stomps"]["a"])
+        self.assertNotIn("A", client._stomp_local, "设备已对齐，local 必须交还")
+
+    def test_local_echo_expires_when_device_never_agrees(self):
+        """设备始终不接受写入 → 超时交还，屏幕改为显示设备真实值。
+
+        宁可显示设备的真实状态，也不要长期显示一个假的亮灯。
+        """
+        client = self._client()
+        client._map(self._snap_on(False))
+        client._stomp_local["A"] = True
+        client._stomp_local_ts["A"] = time.monotonic() - 999   # 远超 echo_hold(3s)
+        out = client._map(self._snap_on(False))    # 设备仍是 False
+        self.assertFalse(out["stomps"]["a"])
+        self.assertNotIn("A", client._stomp_local)
+
+    def test_rig_change_drops_local_echo(self):
+        class Rig:
+            name = "Crunch"
+            volume = None
+            tempo_bpm = 120
+
+        def snap(slot0):
+            class Snap:
+                rig = Rig()
+                current_bank = 0
+                current_rig_slot = slot0
+
+                def effect(self, _slot):
+                    return None
+            return Snap()
+
+        client = self._client()
+        client._map(snap(0))
+        client._stomp_local["A"] = True
+        client._map(snap(1))
+        self.assertEqual(client._stomp_local, {},
+                         "换 rig 后旧音色的块状态必须作废，否则会把上一首的灯带过来")
+
+
 if __name__ == "__main__":
     unittest.main()

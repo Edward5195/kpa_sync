@@ -19,18 +19,29 @@ log = logging.getLogger(__name__)
 try:
     from libkp import (
         Backoff,
+        BeatPulse,
         ConnectOptions,
         Connection,
         ControlPolicy,
         DeviceModel,
+        EffectChanged,
         ReconnectPolicy,
         RecyclePolicy,
         SyncStrategy,
         MorphButton,
         ParamChanged,
+        TempoBpm,
         TunerDeviance,
         TunerNote,
     )
+    try:                       # 0.3.0 有；缺了也不影响主体
+        from libkp import SessionRecycled
+    except Exception:
+        SessionRecycled = None
+    try:                       # 槽索引 -> 槽名（A..REV），EffectChanged 只给索引
+        from libkp.params import EFFECT_SLOT_NAMES as _EFFECT_SLOT_NAMES
+    except Exception:
+        _EFFECT_SLOT_NAMES = ()
     _LIBKP_IMPORT_ERROR = None
 except Exception as exc:                       # 未安装 libkp 时仍可启动并给出明确提示
     DeviceModel = None
@@ -40,10 +51,15 @@ except Exception as exc:                       # 未安装 libkp 时仍可启动
     RecyclePolicy = None
     Backoff = None
     Connection = None
+    BeatPulse = ()
+    TempoBpm = ()
+    EffectChanged = ()
     MorphButton = ()
     ParamChanged = ()
     TunerNote = ()
     TunerDeviance = ()
+    SessionRecycled = None
+    _EFFECT_SLOT_NAMES = ()
     _LIBKP_IMPORT_ERROR = exc
 
 # KPA 调音表页面开关的真实状态位（现场实测确认）：
@@ -134,6 +150,22 @@ def carrier_link_state(down_for: float, data_delay_after: float,
 
 
 
+def _fx_diag_verdict(prev, want: bool, got) -> str:
+    """判定"设备有没有回推效果块状态"。抽成纯函数，便于回归测试。
+
+    关键在于 **prev**（下发前的设备值）：没有它，"下发值 == 后值" 会把
+    "设备本来就这值、什么都没发生" 误判成 "已回推"（v1.5.3 首版踩过：
+    现场一条 `DLY=False, on=False → 已回推` 差点把排查方向带偏）。
+    """
+    if got is None:
+        return "设备没有该槽的状态字段"
+    if prev is not None and bool(prev) == want:
+        return "无区分度：下发前已是该值，请反向再踩一次"
+    if bool(got) == want:
+        return "已回推（从旧值翻到了新值）"
+    return "未回推（快照仍是旧值）"
+
+
 class KpaClient:
     """封装 libkp：连接、订阅、字段映射、断线重连。"""
 
@@ -169,15 +201,73 @@ class KpaClient:
         self._perf_name_next_try = 0.0
         self._perf_name_task = None
         self._reconnects = 0
+        # libkp 主动回收会话的次数（SessionRecycled）。与"设备断流"分开计数：
+        # 回收是我们自己配置造成的，断流是设备侧行为，修法完全不同。
+        self._recycles = 0
+        # 外层会话重建次数。libkp 只在"内部自愈"时把状态置 reconnecting，
+        # 而我们主动丢弃会话再连的情况它不会计数，界面上就永远显示 RECONN 0
+        # ——现场会误以为没重连过（v1.4.8 排查堆断言时踩到）。两者相加才是真数。
+        self._session_rebuilds = 0
         self._last_conn = ""
         # 网线插回后进入"零退避快速重连"的截止时刻（monotonic）；0 = 未在快速窗口内。
         self._relink_fast_until = 0.0
+        # 本轮快速重连已尝试的次数：无上限时会在 3s 窗口里连开十几次 TCP，
+        # 每次握手都会让 KPA 固件分配内存（_sbrk_r 断言的诱因）。
+        self._relink_attempts = 0
+        # 本次会话结束的原因，只写日志用：出现重建时一眼能看出是谁触发的
+        # （事件静默 / libkp 自愈超时 / 网线恢复），不必再靠时间线反推。
+        self._exit_reason = "启动"
+        # 滚动 1 小时内的会话重建时刻。**只用于日志遥测**，不参与任何限流：
+        # 每次重建 = 一次 TCP 握手 + 46 条 burst，KPA Head 的堆只增不减，
+        # 所以"近 1 小时第几次"是判断有没有又陷入抖动循环的关键线索。
+        # 但绝不拿它去拦住重连（设备重启后屏幕必须立刻恢复，2026-11-29 定）。
+        self._rebuild_times: list[float] = []
+        # 事件静默时的探活连续失败次数（有载波才探，连续 2 次才判死）。
+        self._probe_fails = 0
+        # 空闲保活计数（$41 读 + beacon）。设备侧约 600s 收不到客户端任何报文
+        # 就掐掉这个会话，整晚无人操作时会变成每 10 分钟一次握手（2026-11-29）。
+        self._keepalives = 0
+        # TAP 拍灯：设备在 FAST 块里推 BeatPulse（on=True 亮 / False 灭），
+        # 直接跟随即可，不必按 BPM 自己算相位——那样一旦 BPM 变更就会错拍。
+        self._beat_on = False
+        self._beat_ts = 0.0        # 最后一次真实脉冲的 monotonic 时刻
+        self._beat_seen = False    # 是否收到过 BeatPulse（用于只打一次诊断日志）
+        self._tempo_bpm = 0        # 0 = 未知（设备没给过 tempo）
         # MIDI 桥接：USB-MIDI 读取线程 -> 此处 -> 会话所在事件循环执行。
         # libkp 的对象只能在它自己的 loop 里用，跨线程必须走 call_soon_threadsafe。
         self._loop = None
         self._actions = None
+        # 效果块本地回显（v1.5.3）。踩 G-System 踏板后 KPA 音色确实变了，但
+        # 设备**不保证**把 set_effect_enabled 的结果回推到状态流，libkp 本地快照
+        # 因此停在旧值，屏幕方块不动。我们刚写下去的是确定值（不是翻转），
+        # 直接记下来供渲染使用；换 rig / 换组 / 重连时清空，让设备值重新接管。
+        self._stomp_local: dict[str, bool] = {}
+        # 本地回显的时刻。设备回推（实测 0.5s 内到）后必须立刻交还控制权，
+        # 否则面板手动改动会被 local 永久压住 —— 那比"不跟"更糟：屏幕会说谎。
+        self._stomp_local_ts: dict[str, float] = {}
+        # 设备侧效果块状态的上一次观测值。只用于"设备到底会不会推效果块状态"
+        # 这条诊断：值真的翻转时打一行 WARNING，在 KPA 面板上手动开关一次即可验证。
+        # 不参与控制逻辑，纯观测。
+        self._last_device_stomp: dict[str, bool] = {}
+        self._slot_semantics = {
+            str(slot): str(sem)
+            for sem, slot in (self.cfg.get("stomp_slots") or {}).items()
+        }
+        self._last_perf_slot: tuple[int, int] = (-1, -1)
+        self._diag_tasks: set = set()
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    def _forget_fx(self) -> None:
+        """丢掉效果块回显与设备侧观测。
+
+        换 rig / 换组 / 选槽 / 新会话时调用：新音色的块状态完全由设备决定，
+        旧回显会画错；旧的"设备侧观测"也会让第一次对比打出一堆假变化。
+        """
+        self._stomp_local.clear()
+        self._stomp_local_ts.clear()
+        self._last_device_stomp.clear()
+
     def submit(self, kind: str, arg=None) -> bool:
         """线程安全地投递一条 MIDI 动作（供 MidiBridge 调用）。
 
@@ -221,22 +311,50 @@ class KpaClient:
             self._actions = None
             if self._stop.is_set():
                 break
+            self._session_rebuilds += 1
             self.on_state({"conn_ok": False, "data_delay": False})
             now = time.monotonic()
-            if now < self._relink_fast_until:
-                # 网线刚插回：密集快速重试，目标 1s 内恢复。这是人工动作触发的
-                # 一次性重连，不是周期性重建，不会累积成 churn。
-                delay = max(0.05, float(self.cfg.get("relink_retry_s", 0.25)))
-                log.warning("网线已恢复，快速重连：%.2fs 后重试（窗口剩余 %.1fs）",
-                            delay, self._relink_fast_until - now)
+            reason = self._exit_reason or "未知"
+            delay, kind = self._rebuild_decision(now)
+            self._rebuild_times.append(now)
+            # 只做遥测，不做闸门：一小时内的重建次数写进日志，方便事后判断
+            # 是不是又被"静默"骗了。绝不因为它多就拦住重连——设备重启后
+            # 屏幕必须立刻能恢复，这是演出底线（v1.4.9 撤掉硬上限的原因）。
+            recent = sum(1 for t in self._rebuild_times if t > now - 3600.0)
+            if kind == "fast":
+                self._relink_attempts += 1
+                log.warning("网线已恢复，快速重连：%.2fs 后重试（第 %d/%d 次，窗口剩余 %.1fs）",
+                            delay, self._relink_attempts,
+                            max(1, int(self.cfg.get("relink_fast_max", 3))),
+                            self._relink_fast_until - now)
             else:
-                delay = self._backoff
+                if now < self._relink_fast_until:
+                    log.warning("快速重连已试满 %d 次仍未成功，转入常规退避",
+                                max(1, int(self.cfg.get("relink_fast_max", 3))))
+                    self._relink_fast_until = 0.0
+                    self._relink_attempts = 0
                 self._backoff = min(delay * 2, self._max_backoff)
                 # 进程级兜底：正常情况下 _session() 常驻不返回。
                 # 若日志里频繁出现这一行，说明链路在抖动，需现场排查网线/交换机。
-                log.warning("KPA 会话结束，%.0fs 后单次重建（累计重连 %d 次）",
-                            delay, self._reconnects)
+                log.warning("KPA 会话结束（原因：%s），%.0fs 后单次重建"
+                            "（累计重建 %d 次，近 1 小时第 %d 次）",
+                            reason, delay, self._session_rebuilds, recent)
             self._stop.wait(delay)
+
+    def _rebuild_decision(self, now: float) -> tuple[float, str]:
+        """决定下一次重建的等待时长与类型：`fast` / `normal`。
+
+        纯查询，不改状态（`_rebuild_times` 由调用方记录），方便单测。
+
+        这里刻意**不设**"每小时最多重建 N 次"的硬上限：冷却期内设备即便
+        已经恢复，屏上也只会一直显示 OFFLINE，演出中不可接受。真正要治的是
+        "静默被误判成断线"这个起因（见 `_consume` 里的探活），而不是把
+        重连能力锁死。
+        """
+        fast_max = max(1, int(self.cfg.get("relink_fast_max", 3)))
+        if now < self._relink_fast_until and self._relink_attempts < fast_max:
+            return max(0.05, float(self.cfg.get("relink_retry_s", 0.25))), "fast"
+        return self._backoff, "normal"
 
     # ------------------------------------------------------------------
     async def _await_link_up(self) -> None:
@@ -301,6 +419,7 @@ class KpaClient:
             self._model = model
             self._backoff = max(float(self.cfg.get("reconnect_interval_s", 5.0)), 0.5)
             self._relink_fast_until = 0.0   # 已连上，退出快速重连窗口
+            self._relink_attempts = 0
             # 立刻点亮 LINKED：_consume 首次完整映射最多还要等一个轮询周期。
             self.on_state({"error_code": "", "conn_ok": True,
                            "data_delay": False, "link_down": False})
@@ -352,6 +471,15 @@ class KpaClient:
 
         recycle_age = float(self.cfg.get("recycle_session_s", 0) or 0)
         recycle = RecyclePolicy(max_age=recycle_age) if recycle_age > 0 else None
+        # 把"到底要不要周期回收"打成一行日志。这一行是本工程最贵的一条经验：
+        # 2026-11-29 一整晚每小时 6 次握手，就是被 libkp 的 600s 会话回收偷偷做的；
+        # 而当时日志里只留下"KPA 链路 reconnecting"，谁也看不出是谁在掐连接。
+        # 现在每次建连都把生效值写出来，`recycle=off` 是正常，其他值都是 bug。
+        log.warning("会话回收策略：%s；同步策略：%s",
+                    "已禁用（recycle=None，会话一直保持）" if recycle is None
+                    else f"每 {recycle_age:.0f}s 主动断链重建（危险，仅限实验）",
+                    "STREAM_BURST（建连时一次 46 条）" if sync is SyncStrategy.STREAM_BURST
+                    else "OFF（不自动 burst）")
         return ConnectOptions(
             port=int(self.cfg.get("port", 5727)),
             control=control,
@@ -359,6 +487,27 @@ class KpaClient:
             reconnect=reconnect,
             recycle=recycle,
         )
+
+    # ------------------------------------------------------------------
+    async def _probe_alive(self, model) -> bool:
+        """廉价探活：读一次 Rig Volume（$41，page 4 / number 1）。
+
+        只在"有载波但长时间没有事件"时调用，用来区分两件完全不同的事：
+          - KPA 空闲，本来就没东西可推（整晚无人操作）→ 会话是好的；
+          - KPA 已经不认这个会话（固件卡死、半开连接）→ 才需要重建。
+
+        一次读请求对设备的成本远低于重建会话（握手 + 46 条 sync burst），
+        而后者才是固件堆只增不减的来源。探不到也不立刻判死，由调用方
+        连续 2 次失败才动手，避免单次超时（正好撞上换组读名字）误杀会话。
+        """
+        try:
+            await asyncio.wait_for(model.request_param(0x04, 0x01), timeout=0.6)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.info("会话探活失败：%s: %s", type(exc).__name__, exc)
+            return False
 
     # ------------------------------------------------------------------
     async def _send_tuner_beacon(self, model, init: bool) -> None:
@@ -373,6 +522,34 @@ class KpaClient:
             raise
         except Exception as exc:
             log.debug("tuner beacon 发送失败: %s: %s", type(exc).__name__, exc)
+
+    # ------------------------------------------------------------------
+    async def _send_keepalive(self, model) -> bool:
+        """空闲保活：每 `keepalive_idle_s` 给设备发一次廉价报文。
+
+        为什么需要它：2026-11-29 现场日志显示，设备在**客户端 600s 没发过任何
+        报文**之后会主动关掉这个会话（间隔精确到 600.0s，23 次全部如此，
+        且 `recycle_session=None` 已确认不是 libkp 的 10 分钟回收）。整晚
+        无人操作时这就是每 10 分钟一次握手 + 一次 burst，固件堆被慢慢顶穿。
+
+        保活内容刻意选最便宜的两种：
+          - `$41` Rig Volume 读一次（走请求通道，带应答，顺带能确认真还活着）；
+          - 一条 tuner=False 的 beacon（走 stream 写通道），避免"设备只认
+            stream 上的报文"这种可能。
+        两者都不改设备状态，也不触发参数树重扫——这是"续命"，不是"重建"。
+        """
+        self._keepalives += 1
+        ok = await self._probe_alive(model)
+        if ok and bool(self.cfg.get("keepalive_beacon", True)):
+            lease = max(5, int(self.cfg.get("tuner_beacon_lease_s", 30)))
+            try:
+                await model.send_beacon(init=False, tuner=bool(self._tuner_mode_open),
+                                        lease_secs=lease)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("保活 beacon 发送失败: %s: %s", type(exc).__name__, exc)
+        return ok
 
     # ------------------------------------------------------------------
     async def _deviance_poll_loop(self, model) -> None:
@@ -610,18 +787,37 @@ class KpaClient:
             try:
                 if kind == "slot":
                     model.select_slot(int(arg))
+                    self._forget_fx()      # 新 rig，效果块状态由设备决定
                 elif kind == "step":
                     model.step_rig(int(arg))
+                    self._forget_fx()
                 elif kind == "bank":
                     model.step_bank(int(arg) > 0)
+                    self._forget_fx()
                 elif kind == "nav":
                     model.navigate_to(int(arg))
+                    self._forget_fx()
                 elif kind == "fx":
                     # 效果块：arg 是 (槽名, 是否开启)，来自 Toggle 踏板的 CC 值本身
                     # （踩一下 127、再踩一下 0）。按值写，不读当前状态——少一次往返，
                     # 也避免"读到旧状态 → 写反"。重复写同一值是幂等的。
                     slot, on = str(arg[0]), bool(arg[1])
+                    # 下发前先记一次设备侧旧值：诊断要靠它区分"设备回推了"和
+                    # "本来就是这值、什么也没发生"。只读内存快照，不发报文。
+                    prev = None
+                    try:
+                        eff0 = model.state().effect(slot)
+                        prev = None if eff0 is None else getattr(eff0, "on", None)
+                    except Exception:
+                        prev = None
                     await model.set_effect_enabled(slot, on)
+                    # 立刻回显：不依赖设备回推（2026-11-29 现场：音色变了、方块不动）
+                    self._stomp_local[slot] = on
+                    self._stomp_local_ts[slot] = time.monotonic()
+                    semantic = self._slot_semantics.get(slot)
+                    if semantic:
+                        self.on_state({"stomps": {semantic: on}})
+                    self._spawn_fx_diag(model, slot, on, prev)
                 elif kind == "tap":
                     await model.tap_tempo()
                 elif kind == "tuner":
@@ -640,6 +836,47 @@ class KpaClient:
                             kind, arg, type(exc).__name__, exc)
 
     # ------------------------------------------------------------------
+    def _spawn_fx_diag(self, model, slot: str, want: bool, prev=None) -> None:
+        """诊断：0.5s 后读一次设备快照，看它到底有没有回推效果块状态。
+
+        判定必须三点对比：**下发前**、下发值、**0.5s 后**。只看"下发值 == 后值"
+        是没有区分度的——下发 False 而设备本来就 False，快照仍读 False，
+        既不证明回推、也不证明不回推（v1.5.3 首版就踩了这个坑）。
+
+        三种结论：
+          「已回推」      → 屏幕不动是别处的问题（映射/渲染），不该用本地回显遮住；
+          「未回推」      → 设备确实不说，必须靠本地回显；
+          「无区分度」    → 下发前已是该值，本次测试作废，请反向再踩一次。
+        只读本地快照，不发报文、不占请求通道，对设备零影响。
+        """
+        if not bool(self.cfg.get("stomp_echo_diag", False)):
+            return
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(0.5)
+                snap = model.state()
+                eff = snap.effect(slot) if hasattr(snap, "effect") else None
+                got = None if eff is None else getattr(eff, "on", None)
+                empty = None if eff is None else getattr(eff, "is_empty", None)
+                tname = None if eff is None else getattr(eff, "type_name", None)
+                verdict = _fx_diag_verdict(prev, want, got)
+                log.warning("FX 回显诊断：%s 下发前 on=%s → 下发 %s → 0.5s 后 on=%s"
+                            "（is_empty=%s, type=%s）→ %s",
+                            slot, prev, want, got, empty, tname, verdict)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("FX 回显诊断失败: %s: %s", type(exc).__name__, exc)
+
+        try:
+            task = asyncio.create_task(_run())
+        except RuntimeError:
+            return
+        self._diag_tasks.add(task)
+        task.add_done_callback(self._diag_tasks.discard)
+
+    # ------------------------------------------------------------------
     async def _consume(self, model) -> None:
         """事件订阅主循环。FAST + SLOW 事件都从 events() 取，状态树只读快照。"""
         events = model.events()
@@ -654,10 +891,14 @@ class KpaClient:
         # 仅当本会话曾收到过事件才生效，避免 KPA 静默时误判并反复重建（churn）。
         link_dead_after = max(1.0, float(self.cfg.get("link_dead_after_s", 10.0)))
         ever_received = False
+        self._probe_fails = 0
         self._last_conn = ""
         # 新会话重新给 performance 名称一次机会（上一会话可能因断线没读到）。
         self._perf_name_attempts = 0
         self._perf_name_next_try = 0.0
+        # 新会话的设备状态是全新的：效果块回显不能跨会话沿用。
+        self._forget_fx()
+        self._last_perf_slot = (-1, -1)
         stale_after = float(self.cfg.get("stale_after_s", 3.0))
 
         # ---- 链路层快速检测（演出拔插网线）----
@@ -691,6 +932,13 @@ class KpaClient:
         wait_timeout = min(0.5, status_interval)
         last_status = 0.0
         last_full_map = 0.0
+        # 空闲保活：设备约 600s 收不到客户端报文就掐会话，默认每 240s 续一次命。
+        # 0 = 关闭（回到旧行为：整晚无人操作时每 10 分钟一次重连）。
+        keepalive_s = max(0.0, float(self.cfg.get("keepalive_idle_s", 240.0) or 0))
+        next_keepalive = time.monotonic() + keepalive_s if keepalive_s > 0 else 0.0
+        if keepalive_s > 0:
+            log.info("空闲保活已启用：每 %.0fs 发一次 $41 读（+beacon），"
+                     "避免设备 %ds 掐流", keepalive_s, 600)
 
         try:
             while not self._stop.is_set():
@@ -714,6 +962,7 @@ class KpaClient:
                             # 真实拔插：立即退回外层，进入零退避快速重连（目标 1s 内恢复）
                             log.warning("网线恢复（断开 %.2fs），立即重建会话", down_for)
                             self._relink_fast_until = now + relink_window
+                            self._exit_reason = f"网线恢复（断开 {down_for:.1f}s）"
                             self.on_state({"conn_ok": False, "data_delay": True,
                                            "link_down": False})
                             return
@@ -727,7 +976,8 @@ class KpaClient:
                     data_delay, conn_ok = carrier_link_state(down_for, dd_after, off_after)
                     mapped = dict(last_mapped)
                     mapped.update(conn_ok=conn_ok, data_delay=data_delay,
-                                  link_down=True, reconnect_count=self._reconnects)
+                                  link_down=True,
+                                  reconnect_count=self._reconnects + self._session_rebuilds)
                     self.on_state(mapped)
                     await asyncio.sleep(link_poll)
                     continue
@@ -751,9 +1001,34 @@ class KpaClient:
                 # MIDI 桥接指令：G-System 的踩踏在这里落到网络上。
                 await self._apply_actions(model)
 
+                # ---- 空闲保活：别让设备因为"没人说话"而掐掉会话 ----
+                if keepalive_s > 0 and now >= next_keepalive:
+                    quiet = now - last_rx
+                    ok = await self._send_keepalive(model)
+                    next_keepalive = time.monotonic() + keepalive_s
+                    if ok:
+                        last_rx = now        # 会话活着，顺带把静默计时刷新
+                        # 只在首次和第 10/20/30… 次打一行，避免日志被它刷满。
+                        if self._keepalives == 1 or self._keepalives % 10 == 0:
+                            log.warning("空闲 %.0fs，已发保活第 %d 次（$41+beacon）："
+                                        "会话保持，不重建", quiet, self._keepalives)
+                    else:
+                        # 保活失败不等于要立刻重建：交给 libkp 的 stream 断链判定，
+                        # 这里只记录，避免又造出一条"读不到就推倒会话"的路径。
+                        log.warning("保活第 %d 次无应答（$41 超时）：等 libkp 判定链路",
+                                    self._keepalives)
+
                 if event is not None:
                     last_rx = now
                     ever_received = True
+                    # libkp 到点自己把会话换掉：这不是断线，是它在执行 600s 回收。
+                    # 独立打一条，免得又被误读成"设备断流"（2026-11-29 的误判）。
+                    if SessionRecycled is not None and isinstance(event, SessionRecycled):
+                        self._recycles += 1
+                        log.warning("libkp 主动回收会话（本会话已存活 %.0fs，累计 %d 次）："
+                                    "这是一次完整握手 + 一次 burst，不是设备断流；"
+                                    "若频繁出现，检查 recycle_session_s 是否被设成了非 0",
+                                    float(getattr(event, "age", 0) or 0), self._recycles)
                     if isinstance(event, (TunerNote, TunerDeviance)):
                         self._tuner_ts = now
                     if isinstance(event, TunerDeviance):
@@ -761,6 +1036,28 @@ class KpaClient:
                         self._deviance_source = "event"
                     if isinstance(event, MorphButton):
                         self._morph_on = bool(getattr(event, "on", False))
+                    # 设备主动报某槽 Type/On/Mix 变了（用户拧面板，或它确实回推了我们的写入）：
+                    # 以设备为准，丢掉该槽的本地回显，免得屏幕永远停在旧指令上。
+                    if isinstance(event, EffectChanged):
+                        idx = int(getattr(event, "slot", -1) or -1)
+                        if 0 <= idx < len(_EFFECT_SLOT_NAMES):
+                            self._stomp_local.pop(str(_EFFECT_SLOT_NAMES[idx]), None)
+                    # TAP 拍灯：设备在 FAST 块里推的拍脉冲。轻量事件，单独推送，
+                    # 不陪着跑一次完整 _map（每拍都查 8 个 effect 槽纯属浪费）。
+                    if isinstance(event, BeatPulse):
+                        self._beat_on = bool(getattr(event, "on", False))
+                        self._beat_ts = now
+                        if not self._beat_seen:
+                            self._beat_seen = True
+                            # 只打一次：现场据此判断灯是真跟随设备，还是在本地补拍
+                            log.warning("已收到设备拍脉冲（BeatPulse），TAP 灯跟随设备节拍")
+                        self.on_state({"tap_beat": self._beat_on, "tap_ts": self._beat_ts})
+                    if isinstance(event, TempoBpm):
+                        bpm = int(getattr(event, "bpm", 0) or 0)
+                        if bpm != self._tempo_bpm:
+                            log.warning("设备 tempo：%d BPM（TAP 灯基准）", bpm)
+                            self._tempo_bpm = bpm
+                            self.on_state({"tempo_bpm": self._tempo_bpm})
                     # 调音表页面开关：真实状态位，只有踩 TUNER 键时才会变化
                     if isinstance(event, ParamChanged):
                         if getattr(event, "page", None) == TUNER_MODE_PAGE and \
@@ -776,7 +1073,10 @@ class KpaClient:
                     self._emit_status(model)
 
                 # 完整映射只在事件到来或每 0.5s 心跳时跑，避免高频下重复查 8 个 effect 槽。
-                if event is not None or (now - last_full_map) >= 0.5:
+                # 拍脉冲/变速是纯 UI 事件，已经单独 push 过，不必再触发完整映射：
+                # 120 BPM 下每秒 4 个脉冲，每次都查 8 个 effect 槽毫无意义。
+                tap_only = isinstance(event, (BeatPulse, TempoBpm))
+                if (event is not None and not tap_only) or (now - last_full_map) >= 0.5:
                     last_full_map = now
                     try:
                         snap = model.state()
@@ -794,10 +1094,30 @@ class KpaClient:
                             last_rx = now
                             ever_received = False
 
-                        # 数据新鲜度兜底：拔网线时 libkp 本地快照会一直报 connected，
-                        # 只有事件流停了才能发现断线。曾收到过事件才启用，防误判 churn。
-                        link_dead = (not recovered) and ever_received and \
-                                    (now - last_rx) >= link_dead_after
+                        # 数据新鲜度兜底：真的断线时 libkp 本地快照会一直报 connected，
+                        # 只有"事件流停了"能发现。但"事件静默"≠"断线"——整晚没人
+                        # 碰设备时 KPA 本来就不推送。v1.4.8 及以前只要静默 30s 就
+                        # 重建会话，等于整夜反复握手，KPA 堆被压穿（2026-11-29 实测
+                        # 一晚 23 次）。现在分两步：有载波时先发一次廉价读请求探活，
+                        # 能应答就只把计时刷新、绝不动会话；连续 2 次探不到才判死。
+                        silent_for = now - last_rx
+                        link_dead = False
+                        probe_note = ""
+                        if (not recovered) and ever_received and silent_for >= link_dead_after:
+                            if carrier is True and bool(self.cfg.get("link_dead_probe", True)):
+                                alive = await self._probe_alive(model)
+                                self._probe_fails = 0 if alive else self._probe_fails + 1
+                                if alive:
+                                    last_rx = now      # 会话活着，只是没人操作
+                                    probe_note = "（探活成功）"
+                                elif self._probe_fails < 2:
+                                    probe_note = "（探活失败 1 次，再试）"
+                                else:
+                                    link_dead = True
+                                    probe_note = f"（探活连续 {self._probe_fails} 次失败）"
+                            else:
+                                # 没有载波可用（Windows/留空）或显式关闭探活：退回旧行为
+                                link_dead = True
                         mapped["conn_ok"] = value in ("connected", "degraded") and not link_dead
                         # 有载波时以链路层为准：有载波就是通的，不再用"事件静默"推断
                         # 延迟，避免演奏间隙 KPA 不推送时底部一直闪 DATA DELAY。
@@ -823,15 +1143,21 @@ class KpaClient:
                             self._reconnects += 1
                             log.warning("KPA 会话重连中（累计 %d 次）", self._reconnects)
                         self._last_conn = value
-                        mapped["reconnect_count"] = self._reconnects
+                        mapped["reconnect_count"] = self._reconnects + self._session_rebuilds
                         last_mapped = mapped
                         self.on_state(mapped)
                         # 换组后 name 会变：只在 perf 变化/首次连接时读一次，失败退让。
                         self._maybe_refresh_perf_name(model, int(mapped.get("perf", 0) or 0))
 
                         if link_dead:
-                            log.warning("连续 %.0fs 未收到 KPA 事件，判定链路已断，退回外层重建",
-                                        link_dead_after)
+                            self._exit_reason = f"事件静默 {silent_for:.0f}s 且探活失败"
+                            log.warning("连续 %.0fs 未收到 KPA 事件%s，判定链路已断，退回外层重建",
+                                        silent_for, probe_note)
+                        elif probe_note:
+                            log.info("事件静默 %.0fs%s，保持当前会话不重建",
+                                     silent_for, probe_note)
+                        if should_rebuild:
+                            self._exit_reason = f"libkp {value} 超过 {disconnect_grace:.0f}s"
                         if should_rebuild or link_dead:
                             return
                     except Exception as exc:
@@ -857,6 +1183,16 @@ class KpaClient:
         rig = getattr(snap, "rig", None)
         name = getattr(rig, "name", None) if rig is not None else None
         out["rig_name"] = name.strip() if isinstance(name, str) and name.strip() else "--"
+
+        # TAP 拍灯：灯态只由 BeatPulse 事件决定，快照里没有这个字段；
+        # tempo 则以事件为最新，快照里的 rig.tempo_bpm 只作兜底（首次连上时读到）。
+        out["tap_beat"] = self._beat_on
+        out["tap_ts"] = self._beat_ts
+        snap_tempo = getattr(rig, "tempo_bpm", None) if rig is not None else None
+        try:
+            out["tempo_bpm"] = int(self._tempo_bpm or snap_tempo or 0)
+        except (TypeError, ValueError):
+            out["tempo_bpm"] = 0
 
         # Performance 名称不是 state 树里的字段，由 _fetch_perf_name 单独读取并缓存。
         # stale=True 表示名字取自上一组，界面画暗色，读到新名字后自动转亮。
@@ -892,6 +1228,11 @@ class KpaClient:
         slot0 = getattr(snap, "current_rig_slot", None)   # libkp: 0-based, slot 0 = 1 号槽
         out["perf"] = (int(bank) + offset) if bank is not None else 0
         out["slot"] = (int(slot0) + 1) if slot0 is not None else 0
+        # 换 rig 就丢掉效果块回显：新音色的块状态由设备决定，旧回显会画错。
+        perf_slot = (int(out["perf"]), int(out["slot"]))
+        if perf_slot != self._last_perf_slot:
+            self._last_perf_slot = perf_slot
+            self._forget_fx()
 
         tuner = getattr(snap, "tuner", None)
         note = getattr(tuner, "note", None) if tuner is not None else None
@@ -941,6 +1282,8 @@ class KpaClient:
 
         stomps: dict = {}
         stomp_names: dict = {}
+        now = time.monotonic()
+        echo_hold = max(0.5, float(self.cfg.get("stomp_echo_hold_s", 3.0)))
         stomp_slots = self.cfg.get("stomp_slots") or {}
         for semantic, slot_name in stomp_slots.items():
             effect = snap.effect(slot_name) if hasattr(snap, "effect") else None
@@ -959,7 +1302,39 @@ class KpaClient:
             if on is None:
                 continue
             empty = bool(getattr(effect, "is_empty", False))
-            stomps[str(semantic)] = bool(on) and not empty
+            device_on = bool(on) and not empty
+            # 设备侧观测：只报真实翻转，首次观测不报（避免启动刷屏）。
+            # 这一行是"设备到底会不会推效果块状态"的直接答案——在 KPA 面板上
+            # 手动开关一次方块，若出现这行，说明设备在推，屏幕理应跟着变。
+            _key = str(slot_name)
+            _prev_dev = self._last_device_stomp.get(_key)
+            if _prev_dev is not None and _prev_dev != device_on:
+                log.warning("设备侧效果块变化：%s %s→%s（设备推送，非本地回显）",
+                            _key, _prev_dev, device_on)
+            self._last_device_stomp[_key] = device_on
+            # 本地回显优先：设备不回推效果块状态时，这是屏幕能跟着踏板变的唯一依据。
+            # 只在本次 rig 内有效（换 rig 已在上面清空），不会把旧音色的状态带过来。
+            # 本地回显只做"过渡"：踩下瞬间先亮，设备回推一到就交还。
+            # 实测 Head 在写入后 0.5s 内必定回推（2026-11-29 17:33 日志，A/DLY/REV
+            # 六个槽全部 `已回推`），所以 local 停留时间极短，不会遮住面板操作。
+            # 若设备始终不对齐（拒绝写入/固件不推），超过 stomp_echo_hold_s 也交还，
+            # 宁可让用户看到设备的真实状态，也不要让屏幕长期显示一个假的亮灯。
+            local = self._stomp_local.get(str(slot_name))
+            if local is not None:
+                if device_on == local:
+                    # 设备已对齐：交还控制权（这一步是"面板手动改动也能跟"的关键）
+                    self._stomp_local.pop(str(slot_name), None)
+                    self._stomp_local_ts.pop(str(slot_name), None)
+                    local = None
+                else:
+                    _ts = self._stomp_local_ts.get(str(slot_name))
+                    if _ts is not None and (now - _ts) > echo_hold:
+                        log.warning("效果块 %s 本地回显 %.1fs 未被设备接受（设备=%s，本地=%s），"
+                                    "交还设备值", slot_name, echo_hold, device_on, local)
+                        self._stomp_local.pop(str(slot_name), None)
+                        self._stomp_local_ts.pop(str(slot_name), None)
+                        local = None
+            stomps[str(semantic)] = local if local is not None else device_on
         if stomps:
             out["stomps"] = stomps
         if stomp_names:
@@ -1015,6 +1390,10 @@ class KpaClient:
                 "tuner_cents_source": "mock",
                 "tuner_strobe_phase": (idx * 500) % 16384,
                 "tuner_strobe_segments": (idx % 3, idx % 5, idx % 7),
+                # 拍灯：mock 每秒翻转一次，本机就能看清位置与尺寸（真硬件是 FAST 块脉冲）
+                "tap_beat": idx % 2 == 0,
+                "tap_ts": time.monotonic(),
+                "tempo_bpm": 120,
             })
             try:
                 await asyncio.sleep(1.0)

@@ -325,6 +325,34 @@ class ScreenRenderer:
                 pass
 
     # ------------------------------------------------------------------
+    def _tap_lit(self, s: dict) -> bool:
+        """TAP 灯这一帧是否点亮。
+
+        主路径：设备 FAST 块推的 BeatPulse，收到 on/off 就画什么（真同步，
+        中途改 BPM 也不会错拍——本地按周期推算就会）。
+
+        兜底：tempo 已知但超过 2.5 拍没再收到脉冲（固件不推、或事件流刚恢复），
+        按 BPM 本地补拍。这颗灯首先是"设备还在正常工作"的指示，灯死掉就失去了意义；
+        但只在**知道 BPM** 时才补，绝不在未知节拍下凭空闪。
+        """
+        try:
+            bpm = int(s.get("tempo_bpm") or 0)
+        except (TypeError, ValueError):
+            bpm = 0
+        try:
+            ts = float(s.get("tap_ts") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if bpm > 0:
+            period = 60.0 / max(bpm, 1)
+            now = time.monotonic()
+            if ts <= 0.0 or (now - ts) > period * 2.5:
+                # 短闪（最长 120ms）：真机的拍灯是"点"一下，不是半拍长亮。
+                phase = (now % period) if ts <= 0.0 else ((now - ts) % period)
+                return phase < min(0.12, period * 0.35)
+        return bool(s.get("tap_beat"))
+
+    # ------------------------------------------------------------------
     def draw(self, s: dict) -> None:
         if self.screen is None:
             return
@@ -364,7 +392,22 @@ class ScreenRenderer:
             color = self.warn if (
                 temp_c is not None and float(temp_c) >= float(self.cfg.get("temp_warn_c", 80))
             ) else self.off
-            self._blit(f_small.render("  ".join(right_parts), True, color), (w - pad, header_y), right=True)
+            right_surf = f_small.render("  ".join(right_parts), True, color)
+            # TAP 拍灯：紧贴 RECONN 左边的实心小圆，跟随设备拍脉冲亮灭。
+            # 它兼作"数据流还活着"的旁证——FAST 块停了灯就不闪，比看日志直观。
+            if bool(self.cfg.get("tap_led", True)):
+                r = max(3, int(small_px * float(self.cfg.get("tap_led_scale", 0.34) or 0.34)))
+                cx = w - pad - right_surf.get_width() - int(r * 2.6)
+                cy = header_y + right_surf.get_height() // 2
+                lit = self._tap_lit(s)
+                # 灭态保留 30% 亮度：既拉开亮暗对比，又能看出"这里有一颗灯"
+                # （全黑的话灯不闪时会被当成界面缺块，2026-11-29 现场教训同类问题）。
+                pygame.draw.circle(self.screen, self.on if lit else _dim(self.on, 0.30),
+                                   (cx, cy), r)
+                if lit:
+                    # 亮时加一圈细白描边：小圆在 7 寸屏上更容易被余光捕捉到。
+                    pygame.draw.circle(self.screen, _dim(self.text, 0.8), (cx, cy), r, 1)
+            self._blit(right_surf, (w - pad, header_y), right=True)
         pygame.draw.line(self.screen, (45, 45, 45),
                          (pad, header_y + small_px + int(h * 0.012)),
                          (w - pad, header_y + small_px + int(h * 0.012)), 1)
@@ -572,6 +615,15 @@ class ScreenRenderer:
         cell_h = (grid_h - gap) // 2
 
         names = s.get("stomp_names") or {}
+        # 链路末端证据：屏幕这一侧到底收到了什么。点亮/熄灭不跟 KPA 时，
+        # 这一行能一眼分开"值没送到屏幕"和"送到了但画错"——省掉一轮盲改。
+        # 只在真正变化时打，踩一次一行，不影响演出日志可读性。
+        if bool(self.cfg.get("stomp_draw_diag", False)):
+            prev_drawn = getattr(self, "_last_stomps_drawn", None)
+            if prev_drawn is not None and prev_drawn != stomps:
+                diff = {k: v for k, v in stomps.items() if prev_drawn.get(k) != v}
+                log.warning("屏幕收到 stomps 变化：%s", diff)
+            self._last_stomps_drawn = dict(stomps)
         border_w_on = max(3, int(w * 0.0032))
         border_w_off = max(2, int(w * 0.0018))
 

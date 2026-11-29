@@ -46,6 +46,10 @@ kpa:
   # 超出窗口仍未连上才回到上面的 reconnect_interval_s 常规退避。
   relink_fast_window_s: 3.0
   relink_retry_s: 0.25
+  # 快速重连最多试几次。窗口 3s / 间隔 0.25s 若不限次就是 12 次 TCP 握手，
+  # 每次握手 KPA 固件都要分配内存（_sbrk_r 堆断言的诱因，2026-11-29 现场踩到）。
+  # 3 次 = 0.25/0.5/0.75s 各一次，多数情况第一次就连上了，连不上也不该继续砸。
+  relink_fast_max: 3
 
   # 链路死亡兜底判定：连续 N 秒没收到任何 KPA 事件就认定链路已断。
   # 必要性：载波检测不可用（Windows / link_iface 留空）或"网线插着但 KPA 死机"
@@ -55,10 +59,41 @@ kpa:
   # 2026-11-28 由 10s 放宽到 30s：拔网线已由载波检测在 1s 内接管，这一层只做兜底，
   # 放宽可避免 KPA 长时间无推送（演出间隙）被误判成死链而反复重建。
   link_dead_after_s: 30.0
+  # 事件静默时先探活再判死（v1.4.9）。有载波就说明物理层是通的，静默更可能是
+  # "整晚没人操作"。探活 = 读一次 Rig Volume（$41），成本远低于重建会话；
+  # 连续 2 次探不到才判链路已断，避免单次超时（正撞上换组读名字）误杀会话。
+  link_dead_probe: true
+
+  # 空闲保活（v1.5.1，现场日志实证）。设备侧约 600s 收不到客户端任何报文就会
+  # 关掉这个会话：2026-11-29 整晚无人操作，重连间隔精确为 600.0s，一晚 23 次，
+  # 每次一次握手 + 一次 burst，固件堆被顶穿后 _sbrk_r 断言。
+  # 已排除 libkp 侧：recycle_session_s=0.0 时 ConnectOptions.recycle=None，
+  # libkp 不会 spawn 年龄回收任务，600s 只能来自设备。
+  # 保活 = 每 N 秒读一次 $41（+一条 tuner=False 的 beacon），不改设备状态、
+  # 不重扫参数树，只是"说句话"。取 240s，留足 2.5 倍余量。0 = 关闭。
+  keepalive_idle_s: 240.0
+  # 保活是否连 beacon 一起发（beacon 走 stream 写通道，防设备只认 stream 报文）。
+  keepalive_beacon: true
+
+  # 注：**不设**"每小时重建次数上限"。曾试过 4 次/小时 + 900s 冷却，但冷却期内
+  # 即使设备已恢复，屏上也只显示 OFFLINE，演出中不可接受（2026-11-29 决定撤掉）。
+  # 抖动的起因在静默误判，探活已经把它堵住；重连能力必须保持随时可用。
+  # 重建次数只写进日志（"近 1 小时第 N 次"），供事后判断，不参与限流。
 
   # MIDI 桥接指令的有效期（秒）。踩踏投递后若超过该时长仍未连上 KPA，
   # 指令直接丢弃，不在重连后补执行——否则会把音色跳回几秒前踩的那一首。
   midi_action_ttl_s: 1.5
+
+  # 效果块诊断日志（v1.5.3 排查用，默认关闭）。
+  # 现场结论（2026-11-29 17:37）：Head 在 set_effect_enabled 之后 0.5s 内必定
+  # 回推状态，A/B/C/D/DLY/REV 六槽全部 `已回推`，KPA 面板上按键控制 X 也直达屏幕。
+  # 排查结束，平时关掉：每踩一脚会刷 2~3 行 WARNING，演出时没有价值。
+  # 需要复查时把这一项和 display 段的 stomp_draw_diag 都改 true，重启即可。
+  stomp_echo_diag: false          # kpa_client：`FX 回显诊断` + `设备侧效果块变化`
+
+  # 效果块本地回显的"过渡窗口"。踩下瞬间先亮，设备回推一到（实测 0.5s 内）
+  # 立刻交还；超过这个秒数仍未对齐就以设备为准，避免屏幕长期显示假状态。
+  stomp_echo_hold_s: 3.0
 
   # true = 内置模拟状态源，不连真实 KPA。仅用于本机调试 / 屏幕与 MIDI 验证。
   # 正式演出必须为 false。
@@ -237,6 +272,11 @@ display:
   # 指针若变绿会"融进"绿区看不出来；嫌不够亮可提到 #FFEB3B / #FFF176。
   color_warn_hot: "#FFD400"
   color_error: "#FF4444"
+  # TAP 拍灯：顶部 RECONN 左边的一颗小圆，跟随设备 FAST 块的 BeatPulse 亮灭。
+  # 除了节拍参考，它还是"KPA 仍在推数据"的旁证——灯不闪说明脉冲停了（不一定断线）。
+  tap_led: true
+  # 半径 = small_px × 该系数。7 寸屏 small_px≈15 → 半径 5px（直径 10px），够小不抢眼。
+  tap_led_scale: 0.34
   # 字体文件；不存在时自动退回 pygame 内置字体。
   font_path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
   # auto / fbcon / dummy。树莓派 Lite 上 auto 会检测 /dev/fb0 并选用 fbcon；
@@ -255,6 +295,9 @@ display:
   knob_led_on: "#22D3EE"         # 亮灯青色
   knob_led_off: "#30363D"        # 灭灯暗灰
   knob_cap: "#C9D1D9"           # 旋钮中心帽
+  # 屏幕侧诊断：方块状态变化时打一行 `屏幕收到 stomps 变化：{...}`。
+  # 用来分开"值没送到屏幕"和"送到了但画错"。演出时关掉（默认 false）。
+  stomp_draw_diag: false
   stomp_colors:
     a: "#FF5A36"       # 橙红
     b: "#2E86FF"       # 蓝

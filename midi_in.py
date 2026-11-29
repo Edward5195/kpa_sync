@@ -159,6 +159,13 @@ def decode(msg, channel: int | None = None, updown_mode: str = "bank",
     if cc == CC_TUNER:
         return [("tuner", value >= PRESS_THRESHOLD)]
 
+    if 21 <= cc <= 29 and value >= PRESS_THRESHOLD:
+        # X / MOD 没有映射（FX_SLOTS 只覆盖 A~D / DLY / REV），会走下面的原样透传：
+        # KPA 可能照样切换效果，但桥接不知道是哪个槽，也就无法回显到屏幕。
+        # KPA 的效果块 CC 都落在 21~29 这段，踩下时打一行，现场一次即可定位真实编号。
+        log.warning("未映射的效果块候选：CC%d = %d（通道 %s）→ 原样透传；"
+                    "若这是 X 或 MOD，请把 %d 补进 FX_SLOTS", cc, value, msg_channel, cc)
+
     if passthrough_others:
         try:
             return [("raw", retarget_channel(bytes(msg.bin()), kpa_channel))]

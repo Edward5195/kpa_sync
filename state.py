@@ -40,6 +40,12 @@ class AppState:
     data_delay: bool = False
     link_down: bool = False            # 网卡载波丢失（拔网线）-> 界面显示"等待网线"
     midi_ok: bool = False
+    # TAP 拍灯：True = 设备这一拍正亮着（跟随 BeatPulse 的 on 值）。
+    # tap_ts 是最后一次真实脉冲的 monotonic 时刻，渲染器用它判断"设备还在推拍"，
+    # 超过约 2.5 拍没脉冲才退回按 BPM 本地补拍（避免灯死掉看不出活着）。
+    tap_beat: bool = False
+    tap_ts: float = 0.0
+    tempo_bpm: int = 0                 # 0 = 设备还没给过 tempo
     reconnect_count: int = 0
     temp_c: float | None = None
     error_code: str = ""
