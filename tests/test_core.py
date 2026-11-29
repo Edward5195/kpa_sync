@@ -2048,6 +2048,60 @@ class StompReconcileTests(unittest.TestCase):
         self.assertIn("A", client._stomp_local, "也不许丢掉新指令的本地回显")
         self.assertEqual(model.calls, [], "既然已作废，就不该再去读设备")
 
+    def test_confirm_void_when_restomp_lands_during_read(self):
+        """回读请求在途时又踩了一脚：旧结论必须作废，不许覆盖新回显。
+
+        2026-11-29 23:43:02 现场：连踩 A（关 → 开），前一脚的确认在读请求
+        的 await 期间返回，把后一脚的本地回显 pop 掉、把屏幕设回旧值；
+        紧接着一轮对账把"推送还在路上"报成"设备值变了但没推给我们"。
+        序号必须在**每次 await 之后**复查，而不只是睡醒时查一次。
+        """
+        async def run_case():
+            client = self._client(stomp_confirm_s=0.01, stomp_confirm_retry_s=0.01)
+            seen = []
+            client.on_state = lambda d: seen.append(d)
+            gate = asyncio.Event()
+
+            class SlowModel(self._Model):
+                async def request_param(self, page, number):
+                    self.calls.append((page, number))
+                    await gate.wait()
+                    return 0                      # 前一脚（关）的结果
+
+            model = SlowModel(self._snap(True), answers={self.PAGE_A: 0})
+            client._stomp_local["A"] = False
+            client._stomp_local_ts["A"] = time.monotonic()
+            client._stomp_cmd_seq["A"] = 1
+            client._spawn_stomp_confirm(model, "A", False, 1)
+            await asyncio.sleep(0.05)             # 确认已醒，读请求挂在 await 上
+            client._stomp_local["A"] = True       # 期间踩了下一脚：开
+            client._stomp_local_ts["A"] = time.monotonic()
+            client._stomp_cmd_seq["A"] = 2
+            gate.set()
+            await asyncio.sleep(0.2)
+            return client, seen, model
+
+        client, seen, model = asyncio.run(run_case())
+        self.assertTrue(model.calls, "这一脚应触发一次回读")
+        self.assertEqual(seen, [], "过期回读不许改屏幕（会把刚亮起的方块打回旧值）")
+        self.assertIs(client._stomp_local.get("A"), True, "更不许丢掉后一脚的本地回显")
+
+    def test_drift_raced_with_push_is_not_reported_as_dropped_push(self):
+        """推送在"取快照"与"读回"之间到达：措辞不能说成掉推。
+
+        对账先取 before 再发 $41；设备正好在这中间推来这次变化，before 仍是
+        旧值、读回已是新值，于是记成漂流。屏幕最多错不到 1s，推送没断。
+        """
+        client = self._client()
+        client._last_device_stomp_ts["A"] = time.monotonic()
+        self.assertTrue(client._drift_raced_with_push({"a": (False, True)}, 4.0))
+        client._last_device_stomp_ts["A"] = time.monotonic() - 30
+        self.assertFalse(client._drift_raced_with_push({"a": (False, True)}, 4.0))
+        client._last_device_stomp_ts["A"] = time.monotonic()
+        self.assertFalse(
+            client._drift_raced_with_push({"a": (False, True), "b": (True, False)}, 4.0),
+            "有一个槽沉默地漂了，就不能把整条说成擦肩")
+
     def test_confirm_skips_request_when_snapshot_already_agrees(self):
         """设备已推回（快照 == 期望值）→ 不再占用单线程的请求通道。"""
         async def run_case():

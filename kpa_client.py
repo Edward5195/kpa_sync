@@ -257,6 +257,10 @@ class KpaClient:
         # 这条诊断：值真的翻转时打一行 WARNING，在 KPA 面板上手动开关一次即可验证。
         # 不参与控制逻辑，纯观测。
         self._last_device_stomp: dict[str, bool] = {}
+        # 上一次观测到该槽翻转的时刻。只用于对账日志措辞：对账是"先取快照再
+        # 发读请求"，设备若正好在中间推来这次变化，会被记成一次漂移，但屏幕
+        # 其实一直是对的。有它才能把"擦肩"和"真掉推"分开说。
+        self._last_device_stomp_ts: dict[str, float] = {}
         # 槽名 -> 页码。轮询对账要用：$41 读 page/3 就是该槽的开关状态。
         self._stomp_pages: dict[str, int] = {
             str(name).upper(): int(page) for name, page in (_EFFECT_SLOTS or ())
@@ -292,6 +296,7 @@ class KpaClient:
         self._stomp_local.clear()
         self._stomp_local_ts.clear()
         self._last_device_stomp.clear()
+        self._last_device_stomp_ts.clear()
         self._stomp_local_warned.clear()
         # 在途的回读确认一并作废：它们读的是新音色的槽，比旧音色的期望值只会误报。
         self._stomp_cmd_seq.clear()
@@ -968,6 +973,26 @@ class KpaClient:
                 drift[str(semantic)] = (bool(before), bool(got))
         return drift, read_ok
 
+    def _drift_raced_with_push(self, drift: dict, interval: float) -> bool:
+        """漂移是否全部属于"设备推送与本轮对账擦肩"。
+
+        对账是先取一次快照（before）再发 `$41`。设备正在推这次变化时，推送
+        可能正好落在两者之间：before 还是旧值，读回来已是新值，于是记成一次
+        漂移。这种漂移屏幕最多错不到一秒、推送并没有断，不该写成掉推。
+        判据：**所有**漂移槽都在近 1.5s（或半个对账周期）内观测到过设备翻转。
+        """
+        if not drift:
+            return False
+        window = max(1.5, interval * 0.5)
+        now = time.monotonic()
+        sem_to_slot = {v: k for k, v in self._slot_semantics.items()}
+        for sem in drift:
+            slot = sem_to_slot.get(str(sem))
+            ts = self._last_device_stomp_ts.get(str(slot)) if slot else None
+            if ts is None or (now - ts) > window:
+                return False
+        return True
+
     async def _stomp_reconcile_loop(self, model) -> None:
         """定期对账，把"设备不再推、屏幕冻住"这一类问题自愈掉。"""
         interval = float(self.cfg.get("stomp_poll_s", 4.0) or 0)
@@ -1010,6 +1035,11 @@ class KpaClient:
                     # 只是 libkp 快照陈旧。不能说成"推送已中断"。
                     log.warning("效果块对账：快照陈旧 %s（该槽此前按本地回显显示，屏幕无变化）"
                                 "—— 已按设备值刷新快照", diff)
+                elif self._drift_raced_with_push(drift, interval):
+                    # 推送在"取快照"与"读回"之间到达：漂移是真的，但推送没断，
+                    # 屏幕最多错不到一秒。写成"掉推"会让人白翻一晚上日志。
+                    log.warning("效果块对账：%s 与本轮对账擦肩（设备推送恰好在取快照后才到）"
+                                "—— 已按设备值对齐，屏幕本来就对（无需处理）", diff)
                 else:
                     log.warning("效果块对账：设备值变了但没推给我们 %s —— 已按设备值刷新屏幕"
                                 "（屏幕此前停在旧值，最多晚 %.0fs）", diff, interval)
@@ -1069,13 +1099,25 @@ class KpaClient:
                     got = await self._read_stomp(model, slot)
                     if got is None:
                         return
+                    # 读请求本身是一次 await（几十到几百毫秒）。这段时间里用户
+                    # 可能已经踩了同一槽的下一脚：`_stomp_local` 已被新指令改写、
+                    # 序号也变了。此时拿旧读回值去 pop 回显、去 on_state，就会把
+                    # 新一脚刚刚点亮的方块打回旧值 —— 屏幕闪一下，还顺带把
+                    # 本地回显抹掉，下一轮对账因此把"推送还在路上"报成掉推。
+                    # 2026-11-29 23:43:02 那条 A False→True 就是这么来的。
+                    if _superseded():
+                        return
                     if got != want:
                         # 再给设备一次机会：换 rig 时写入可能被延后处理。
                         await asyncio.sleep(max(0.0, float(self.cfg.get("stomp_confirm_retry_s", 0.6) or 0)))
                         if _superseded():
                             return            # 复读等待期间又被踩了一次，判据同样作废
                         again = await self._read_stomp(model, slot)
-                        if again is None or again == want:
+                        if again is None:
+                            return
+                        if _superseded():
+                            return            # 复读回来才发现被接管：旧结论作废
+                        if again == want:
                             return
                         log.warning("效果块 %s 写入未生效：想要 %s，设备回读 %s（踏板指令可能丢了）",
                                     slot, want, again)
@@ -1599,6 +1641,7 @@ class KpaClient:
             if _prev_dev is not None and _prev_dev != device_on:
                 log.warning("设备侧效果块变化：%s %s→%s（设备推送，非本地回显）",
                             _key, _prev_dev, device_on)
+                self._last_device_stomp_ts[_key] = now
             self._last_device_stomp[_key] = device_on
             # 本地回显优先：设备不回推效果块状态时，这是屏幕能跟着踏板变的唯一依据。
             # 只在本次 rig 内有效（换 rig 已在上面清空），不会把旧音色的状态带过来。
