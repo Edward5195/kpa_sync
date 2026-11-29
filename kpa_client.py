@@ -270,6 +270,10 @@ class KpaClient:
         # 序号不匹配 = 已被新指令接管，本次确认静默作废。
         self._stomp_cmd_tick = 0
         self._stomp_cmd_seq: dict[str, int] = {}
+        # 上一轮对账里"漂移发生时该槽本来在用本地回显"的槽集合。只用于措辞：
+        # 这种漂移屏幕本来就是对的（回显值=设备值），没有可见故障，
+        # 不能一概说成"推送已中断"——那会把正常情况写成事故。
+        self._reconcile_local_seen: set[str] = set()
         self._slot_semantics = {
             str(slot): str(sem)
             for sem, slot in (self.cfg.get("stomp_slots") or {}).items()
@@ -934,6 +938,7 @@ class KpaClient:
         now = time.monotonic()
         drift: dict = {}
         read_ok = True
+        self._reconcile_local_seen = set()
         for semantic, slot_name in slots.items():
             slot = str(slot_name)
             ts = self._stomp_local_ts.get(slot)
@@ -941,6 +946,8 @@ class KpaClient:
                 continue                      # 自己刚写过，别抢
             if ts is not None:
                 # 回显已过期：这次读到的才是真值，先交还控制权再问。
+                # 记下来供调用方措辞：这种漂移屏幕本来就是对的，没有可见故障。
+                self._reconcile_local_seen.add(str(semantic))
                 self._stomp_local.pop(slot, None)
                 self._stomp_local_ts.pop(slot, None)
                 self._stomp_local_warned.discard(slot)
@@ -972,6 +979,7 @@ class KpaClient:
         log.info("效果块轮询对账已启用：每 %.1fs 主动读一次设备（8 个槽），"
                  "设备停止推送时由它兜底", interval)
         base_interval = interval
+        loop_start = time.monotonic()          # 用于区分"首轮校准"与"运行中掉推"
         fails = 0
         while not self._stop.is_set():
             try:
@@ -990,9 +998,21 @@ class KpaClient:
             if drift:
                 fails = 0
                 interval = base_interval
-                log.warning("效果块对账：设备值与本地快照不一致 %s —— 设备推送已中断，"
-                            "已按设备值刷新屏幕（自动纠正，不是你操作错了）",
-                            {k: f"{a}→{b}" for k, (a, b) in drift.items()})
+                age = time.monotonic() - loop_start
+                diff = {k: f"{a}→{b}" for k, (a, b) in drift.items()}
+                if age < 12:
+                    # 刚建连：burst 里的初始值与设备当前状态对不齐，属正常首轮校准。
+                    # 2026-11-29 22:52:07 那条 A False→True 就是它，不是推送故障。
+                    log.warning("效果块对账：建连 %.0fs 首轮校准，快照与设备不一致 %s —— "
+                                "已按设备值对齐（正常，无需处理）", age, diff)
+                elif set(drift) & self._reconcile_local_seen:
+                    # 漂移的槽本来由本地回显显示，值等于设备值：屏幕本来就对，
+                    # 只是 libkp 快照陈旧。不能说成"推送已中断"。
+                    log.warning("效果块对账：快照陈旧 %s（该槽此前按本地回显显示，屏幕无变化）"
+                                "—— 已按设备值刷新快照", diff)
+                else:
+                    log.warning("效果块对账：设备值变了但没推给我们 %s —— 已按设备值刷新屏幕"
+                                "（屏幕此前停在旧值，最多晚 %.0fs）", diff, interval)
                 try:
                     self.on_state(self._map(model.state()))
                 except Exception as exc:
