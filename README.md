@@ -4,6 +4,15 @@
 
 **不接管音频链路**：音频通路不受影响。v1.4 起的接线是 `G-System MIDI OUT → Pi USB-MIDI IN`，Pi 再经网线控制 KPA（回退方式见下方说明）。
 
+
+
+https://github.com/user-attachments/assets/7f73f29c-80c9-480d-a930-4c1cd76f4356
+
+
+
+
+
+
 ---
 
 ## 1. 数据流
