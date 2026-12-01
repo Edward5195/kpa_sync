@@ -858,9 +858,11 @@ python selftest.py --seconds 8            # Mock KPA + 假 MIDI + dummy 屏幕�
 | A7 | MIDI 断开恢复 | 拔 USB-MIDI 再插回 | ≤10s 重开端口并补发全量 CC | 待测 |
 | A8 | 进程自愈 | `sudo systemctl kill -s SIGSEGV kpa-sync` | ≤5s 自启并恢复 | 待测 |
 | A9 | 参数可配 | 改任一 CC 号或 IP 后重启 | 生效且无需改代码 | 待测 |
-| A10 | 长稳 | 连续运行 4 小时 | 内存增长 <50MB，无掉线累积、无日志爆量 | **通过（32h52m）**：2026-11-30 00:05 → 12-01 08:58 单进程连续运行，`RECONN`=0、`reconnecting`/`会话结束`/`无应答`=0，保活 350 次无缺行，日志无爆量。RSS 59.5MB（`ps -o rss=` 60912KB，单点采样、无基线；`MemoryCurrent` 为 `[not set]`，见下方注） |
+| A10 | 长稳 | 连续运行 4 小时 | 内存增长 <50MB，无掉线累积、无日志爆量 | **通过（47h42m）**：2026-11-30 00:05 → 12-01 23:48 单进程连续运行，`RECONN`=0、`reconnecting`/`会话结束`/`无应答`=0，保活 350 次无缺行，日志无爆量。内存**两点对比**：32h52m 时 RSS 60912KB → 47h42m 时 61072KB（**+160KB / 14h50m**），且 `VmHWM`=`VmRSS`=61072KB，即 47 小时全生命周期峰值只有 61MB |
 
-> A10 的两条注记：① 内存那一格是**单点采样**，`ps` 只能证明"此刻 59.5MB"，不能证明"没涨"；要闭合需隔 24 小时再取一次对比。② `systemctl show -p MemoryCurrent` 返回 `[not set]` 是因为本机 unit 未开启 cgroup 内存记账（树莓派 OS 默认），不是故障；想让 `MemoryCurrent` 可用，执行 `sudo systemctl set-property kpa-sync MemoryAccounting=yes`（会生成 drop-in，重启后仍生效），或用 `/proc/<pid>/status` 的 `VmRSS`/`VmHWM` 直接读——后者还能给出**运行期峰值**，比单点 RSS 更有说服力。
+> A10 内存的测法（供复现）：`MemoryCurrent` 在本机为 `[not set]`（unit 未开 cgroup 记账，非故障），改用
+> `ps -o rss=,etime= -p $(systemctl show -p MainPID --value kpa-sync); grep -E 'VmRSS|VmHWM' /proc/$(systemctl show -p MainPID --value kpa-sync)/status`。
+> `VmHWM` 是运行期峰值：**HWM == RSS** 说明当前值就是历史最高，没有"某个时刻涨上去又降回"的锯齿；配合两点的 RSS 差值，足够判定有无泄漏。若想让 `MemoryCurrent` 可用：`sudo systemctl set-property kpa-sync MemoryAccounting=yes`。
 
 ---
 
