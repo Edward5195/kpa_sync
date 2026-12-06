@@ -691,13 +691,28 @@ sudo reboot
 
 连接器名以 `ls /sys/class/drm/` 为准——Pi 4 上是 **`card1-HDMI-A-1`**（`card0` 是 v3d 渲染节点，`card1` 才是显示控制器）；内核参数里只写 `HDMI-A-1`，**不带** `card1-` 前缀。
 
-结果：重启后 `virtual_size` 恒为 `1360,768`、`modes` 首项恒为 `1360x768`，反复拔插 10 次画面均为满屏。
+结果（2026-12-06 22:35 现场确认）：重启后 `virtual_size` 恒为 `1360,768`、`modes` 首项恒为 `1360x768`，清理重复参数后再次重启、反复拔插，画面**每次都满屏**，问题关闭。
 
-三个坑：
+四个坑：
 
 1. **顺序不能反**——先重启回正常画面再导 EDID；残缺状态下导出的多半是全 0。
-2. **`sed` 只能跑一次**。现场曾重复执行，cmdline 里出现两段一模一样的 `drm.edid_firmware=…`（内核不报错、行为不变，但很难看）。跑完用 `grep -o 'drm.edid_firmware=[^ ]*' /boot/firmware/cmdline.txt | wc -l` 确认为 `1`。
-3. **这是给屏"撒谎"**：换显示器/接电视时必须回退——`sudo cp /boot/firmware/cmdline.txt.pre-edid /boot/firmware/cmdline.txt && sudo reboot`。若 EDID 那条路走不通，退而求其次用 `video=HDMI-A-1:1360x768@60e` 强制时序（`e` = 强制使能，无 EDID 也按此输出）。
+2. **`sed '1s|$|…|'` 不幂等，跑两次就是两段**。现场踩过：cmdline 里出现两段一模一样的 `drm.edid_firmware=…`（内核取同一个值、行为不变，但基线难看）。别用"去重"的 `sed` 去修，最省事的是**清空再追加，每步断言**：
+
+   ```bash
+   sudo sed -i 's| drm\.edid_firmware=[^ ]*||g' /boot/firmware/cmdline.txt
+   grep -o 'drm.edid_firmware=[^ ]*' /boot/firmware/cmdline.txt | wc -l    # 必须 0
+   sudo sed -i '1s|$| drm.edid_firmware=HDMI-A-1:edid/panel.bin|' /boot/firmware/cmdline.txt
+   grep -o 'drm.edid_firmware=[^ ]*' /boot/firmware/cmdline.txt | wc -l    # 必须 1
+   ```
+
+3. **备份可能本身就不干净**。现场那份 `cmdline.txt.pre-edid` 是在第一次 `sed` **之后**拍的，里面已经含一段参数——于是"还原（1 段）+ 追加（1 段）"得到 2 段，白忙一次。改之前先 `grep` 确认备份里没有该参数；已经晚了就按第 2 条清空重加，并另留一份真正干净的基线：
+
+   ```bash
+   sudo sed 's| drm\.edid_firmware=[^ ]*||g' /boot/firmware/cmdline.txt > /tmp/cmdline.no-edid
+   sudo cp /tmp/cmdline.no-edid /boot/firmware/cmdline.txt.no-edid
+   ```
+
+4. **这是给屏"撒谎"**：换显示器/接电视时必须回退——`sudo cp /boot/firmware/cmdline.txt.no-edid /boot/firmware/cmdline.txt && sudo reboot`。若 EDID 那条路走不通，退而求其次用 `video=HDMI-A-1:1360x768@60e` 强制时序（`e` = 强制使能，无 EDID 也按此输出）。
 
 ### 4.18 USB-MIDI 热插拔不重新枚举：等不到异常，就得主动查（v1.6.0）
 
