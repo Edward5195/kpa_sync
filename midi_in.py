@@ -35,6 +35,16 @@ G-System 实测输出（ch10，现场抓包）：
     因此不需要"翻转"语义——翻转必须先读 KPA 当前状态再取反，多一次往返，
     且读到旧状态就会把块按反。改为**按值下发**：value >= 64 即开，否则关。
     好处是幂等：连着两条 127 仍然只是"开"，不会因为重复消息反向。
+
+2026-12-06 v1.7.0（换踏板，20 键自制板分成两块、各一路 USB）：
+    1) 端口管理从"单个"改成"按名字集合收敛"：枚举到的匹配端口全部打开，每
+       port_check_s 再枚举一次、多退少补。拔掉一路只关那一路，另一路继续收，
+       ready = 至少还有一路在。
+    2) device_name_keyword 支持多个（逗号分隔或 YAML 列表）；留空 = 接收全部
+       输入端口——专用机器上两块板名字不同也不用逐个填。
+    3) channel 支持列表 / 逗号串，两块板可以各用一个通道。
+    4) FX_SLOTS 搬进 config（midi_in.fx_map），并补上 X=21 / MOD=22：原来这两
+       个槽没有映射，只能靠透传，屏幕也就永远收不到它们的回显。
 """
 from __future__ import annotations
 
@@ -64,11 +74,16 @@ PRESS_THRESHOLD = 64        # 踩下=127、松开=0；只在 >=64 时触发，�
 # 效果块 / Delay / Reverb：走 libkp 状态写（set_effect_enabled），按 CC 值下发。
 # G-System 这几个踏板是 Toggle 模式（踩一下 127、再踩一下 0），所以值本身就是
 # 目标状态，不需要翻转；也不需要看 KPA 当前状态，少一次往返、不怕读到旧值。
+# v1.7.0 起这张表可被 config 覆盖（midi_in.fx_map），换踏板只需改配置、不动代码。
+# 这里的默认值 = G-System 的编号，仅补上 X / MOD 两项（原来缺，那两个槽只能靠透传，
+# 屏幕也就收不到回显）。
 FX_SLOTS = {
     17: "A",    # module A
     18: "B",    # module B
     19: "C",    # module C
     20: "D",    # module D
+    21: "X",    # module X
+    22: "MOD",  # module MOD
     27: "DLY",  # delay
     29: "REV",  # reverb
 }
@@ -76,6 +91,77 @@ FX_SLOTS = {
 # KPA 参数流接受的 MIDI 通道（1-based）。libkp 的 CC_CHANNEL 是 0，即通道 1；
 # 它自己的 CC47/CC50~54 走这条通道切换 slot 有效，证明设备认的是通道 1。
 KPA_CHANNEL_DEFAULT = 1
+
+
+def _channel_set(channel) -> frozenset[int]:
+    """把通道配置归一化为 1-based 通道集合；空集合表示"不过滤"。
+
+    踏板可以只有一块、也可以像现在这样两块各占一路 USB、各自设通道，所以这里
+    同时接受 `0`（不过滤）、`10`、`"10"`、`"10,11"`、`[10, 11]` 以及 YAML 列表。
+    """
+    if channel is None or isinstance(channel, bool):
+        return frozenset()
+    if isinstance(channel, (int, float)):
+        value = int(channel)
+        return frozenset() if value <= 0 else frozenset({value})
+    if isinstance(channel, (list, tuple, set, frozenset)):
+        merged: set[int] = set()
+        for item in channel:
+            merged |= _channel_set(item)
+        return frozenset(merged)
+    out: set[int] = set()
+    for part in str(channel).replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            continue
+        if value > 0:
+            out.add(value)
+    return frozenset(out)
+
+
+def _channel_text(channel) -> str:
+    """日志里怎么念通道：空集合念"全部"。"""
+    chans = _channel_set(channel)
+    return "全部" if not chans else "、".join(str(c) for c in sorted(chans))
+
+
+def _keyword_list(raw) -> list[str]:
+    """端口名关键字归一化：支持逗号分隔字符串与 YAML 列表，统一小写。"""
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = str(raw or "").replace("，", ",").split(",")
+    return [p.strip().lower() for p in parts if p and p.strip()]
+
+
+def _fx_map(raw) -> dict[int, str]:
+    """把 config 的 `fx_map` 归一化成 {cc: 槽位名}；为空则用默认表。
+
+    YAML 里写成 `17: A` 就是 int 键；写成字符串 `"17:A,18:B"` 也认。
+    """
+    if not raw:
+        return dict(FX_SLOTS)
+    items = []
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    else:
+        for pair in str(raw).replace("，", ",").replace(";", ",").split(","):
+            if ":" in pair:
+                items.append(tuple(pair.split(":", 1)))
+    out: dict[int, str] = {}
+    for key, value in items:
+        try:
+            cc = int(key)
+        except (TypeError, ValueError):
+            continue
+        name = str(value).strip()
+        if cc >= 0 and name:
+            out[cc] = name
+    return out or dict(FX_SLOTS)
 
 # 这些消息类型与音乐无关（时钟、系统复位等），一律不转发。
 _SKIP_TYPES = frozenset({
@@ -111,10 +197,15 @@ def retarget_channel(raw: bytes, kpa_channel: int = KPA_CHANNEL_DEFAULT) -> byte
     return bytes([new_status]) + bytes(raw[1:])
 
 
-def decode(msg, channel: int | None = None, updown_mode: str = "bank",
+def decode(msg, channel=None, updown_mode: str = "bank",
            passthrough_others: bool = True,
-           kpa_channel: int = KPA_CHANNEL_DEFAULT) -> list[tuple[str, object]]:
+           kpa_channel: int = KPA_CHANNEL_DEFAULT,
+           fx_slots: dict[int, str] | None = None) -> list[tuple[str, object]]:
     """把一条 mido 消息解码成 KpaClient 可执行的动作列表。
+
+    `channel` 可以是单个通道号、逗号分隔字符串或列表（两块踏板各用一路 USB、
+    各自通道时会用到），空值表示不过滤。
+    `fx_slots` 覆盖默认的 CC→槽位表（来自 `midi_in.fx_map`）。
 
     返回 [("slot", 1..5) | ("step", ±1) | ("bank", ±1) | ("nav", index)
           | ("fx", (槽名, 是否开启)) | ("tap", None) | ("tuner", bool) | ("raw", bytes)]。
@@ -123,9 +214,12 @@ def decode(msg, channel: int | None = None, updown_mode: str = "bank",
     if is_realtime(msg):
         return []
 
+    channels = _channel_set(channel)
     msg_channel = getattr(msg, "channel", None)
-    if channel and isinstance(msg_channel, int) and (msg_channel + 1) != channel:
+    if channels and isinstance(msg_channel, int) and (msg_channel + 1) not in channels:
         return []
+
+    fx_map = FX_SLOTS if fx_slots is None else fx_slots
 
     kind = getattr(msg, "type", "")
     if kind == "program_change":
@@ -151,9 +245,9 @@ def decode(msg, channel: int | None = None, updown_mode: str = "bank",
             return []
         return [("slot", cc - CC_SLOT_FIRST + 1)]
 
-    if cc in FX_SLOTS:
+    if cc in fx_map:
         # Toggle 踏板：127 = 开、0 = 关，按值下发即可（幂等，重复消息不会反向）。
-        return [("fx", (FX_SLOTS[cc], value >= PRESS_THRESHOLD))]
+        return [("fx", (fx_map[cc], value >= PRESS_THRESHOLD))]
     if cc == CC_TAP:
         return [("tap", None)] if value >= PRESS_THRESHOLD else []
     if cc == CC_TUNER:
@@ -180,10 +274,16 @@ class MidiBridge:
     def __init__(self, cfg: dict, on_action):
         conf = (cfg or {}).get("midi_in") or {}
         self.enabled = bool(conf.get("enabled", False))
-        self.keyword = str(conf.get("device_name_keyword", "") or "").strip().lower()
-        self.channel = int(conf.get("channel", 0) or 0)
+        # 关键字可给多个（逗号分隔或列表）：现场是两块踏板各占一路 USB，
+        # 名字未必相同。留空 = 打开全部输入端口，专用机器上"插上就认"最省事。
+        self.keywords = _keyword_list(conf.get("device_name_keyword", ""))
+        raw_channel = conf.get("channel", 0)
+        self.channels = _channel_set(raw_channel)
+        self.channel_label = _channel_text(raw_channel)
         self.updown_mode = str(conf.get("updown_mode", "bank") or "bank").lower()
         self.kpa_channel = int(conf.get("kpa_channel", KPA_CHANNEL_DEFAULT) or 0)
+        # 效果块 CC → 槽位：可被 config 覆盖，换踏板只改配置、不动代码。
+        self.fx_map = _fx_map(conf.get("fx_map"))
         # 效果块去抖：Toggle 踏板一次踩踏只发一条消息，正常踩踏间隔 ≥0.5s，
         # 这个窗口只用来吞掉偶发的重复报文（USB 重传 / 端口重开时的回放），
         # 窗口取 300ms 不会误伤真人连续快踩。
@@ -197,8 +297,9 @@ class MidiBridge:
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._port = None
-        self._port_name = ""
+        # 多路端口：端口名 → 已打开的 port。两块踏板各一路 USB 时字典里会有两项；
+        # 拔掉一路只关那一路，另一路继续收，不用整块重来。
+        self._ports: dict[str, object] = {}
         self._last_check = 0.0
         self.ready = False
         self._last_error = ""
@@ -209,11 +310,15 @@ class MidiBridge:
     # ------------------------------------------------------------------
     def start(self) -> None:
         if not self.enabled:
-            log.warning("MIDI 输入桥接未启用（midi_in.enabled=false），踩 G-System 不会控制 KPA")
+            log.warning("MIDI 输入桥接未启用（midi_in.enabled=false），踩踏板不会控制 KPA")
             return
         if mido is None:
             log.error("MIDI 输入不可用，mido 未安装: %s", _MIDO_IMPORT_ERROR)
             return
+        log.warning("MIDI 输入桥接启动：关键字 %s，接收通道 %s，Up/Down=%s，透传改写为 KPA 通道 %s",
+                    "、".join(self.keywords) if self.keywords else "（未配置，接收全部输入端口）",
+                    self.channel_label, self.updown_mode,
+                    self.kpa_channel if self.kpa_channel > 0 else "不改写")
         self._thread = threading.Thread(target=self._run, name="midi-in", daemon=True)
         self._thread.start()
 
@@ -221,48 +326,63 @@ class MidiBridge:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=3)
-        self._close_port()
+        self._close_all()
 
     # ------------------------------------------------------------------
-    def _open(self) -> bool:
+    def _matching(self, names) -> list[str]:
+        """按关键字筛出该收的端口；没配关键字就认为"这台机器上的输入口都是踏板"。"""
+        if not self.keywords:
+            return list(names)
+        return [n for n in names if any(k in str(n).lower() for k in self.keywords)]
+
+    def _open_named(self, name: str) -> bool:
+        try:
+            port = mido.open_input(name)
+        except Exception as exc:
+            self._note_error(f"打开 MIDI 输入失败 {name}: {type(exc).__name__}: {exc}")
+            return False
+        self._ports[name] = port
+        self._last_check = time.monotonic()
+        self._last_error = ""
+        self._unknown_channel_logged = False
+        self.ready = True
+        log.warning("MIDI 输入已连接：%s（共 %d 路，接收通道 %s）",
+                    name, len(self._ports), self.channel_label)
+        return True
+
+    def _open_all(self) -> bool:
         try:
             names = mido.get_input_names()
         except Exception as exc:
             self._note_error(f"无法枚举 MIDI 输入端口: {type(exc).__name__}: {exc}")
             return False
         if not names:
-            self._note_error("没有 MIDI 输入端口（检查 USB-MIDI 线与 G-System OUT 接线）")
+            self._note_error("没有 MIDI 输入端口（检查 USB 线与踏板接线）")
             return False
+        targets = self._matching(names)
+        if not targets:
+            # 关键字没配上时宁可不用也不乱选：选错端口等于脚上没反应却查不出原因。
+            self._note_error(f"没有端口匹配关键字 {self.keywords!r}，现有: {names}")
+            return False
+        for name in targets:
+            if name not in self._ports:
+                self._open_named(name)
+        return bool(self._ports)
 
-        target = next((n for n in names if self.keyword and self.keyword in n.lower()), None)
-        if target is None:
-            # 关键字没配上时，宁可不用也不乱选：选错端口等于脚上没反应却查不出原因。
-            self._note_error(f"没有端口匹配关键字 {self.keyword!r}，现有: {names}")
-            return False
-        try:
-            self._port = mido.open_input(target)
-            self._port_name = target
-            self._last_check = time.monotonic()
-            self.ready = True
-            self._last_error = ""
-            log.warning("MIDI 输入已连接：%s（接收通道 %s，Up/Down=%s，透传改写为 KPA 通道 %s）",
-                        target, self.channel or "全部", self.updown_mode,
-                        self.kpa_channel if self.kpa_channel > 0 else "不改写")
-            return True
-        except Exception as exc:
-            self._note_error(f"打开 MIDI 输入失败 {target}: {type(exc).__name__}: {exc}")
-            return False
-
-    def _close_port(self) -> None:
-        self.ready = False
-        self._port_name = ""
-        if self._port is None:
+    def _close_named(self, name: str) -> None:
+        port = self._ports.pop(name, None)
+        self.ready = bool(self._ports)
+        if port is None:
             return
         try:
-            self._port.close()
+            port.close()
         except Exception:
             pass
-        self._port = None
+
+    def _close_all(self) -> None:
+        for name in list(self._ports):
+            self._close_named(name)
+        self.ready = False
 
     def _note_error(self, text: str) -> None:
         """同样的错误只报一次，避免 USB 线没插时日志被刷满。"""
@@ -271,73 +391,63 @@ class MidiBridge:
             log.warning("MIDI 输入：%s", text)
 
     # ------------------------------------------------------------------
-    def _hotplug_check(self) -> bool:
-        """USB 热插拔检测：端口对象不会因设备消失而报错，只能主动重枚举。
+    def _hotplug_check(self) -> None:
+        """USB 热插拔：端口对象不会因设备消失而报错，只能主动重枚举。
 
-        实测（2026-12-06 现场）：拔掉 G-System 的 USB-MIDI 再插回，`iter_pending()`
-        既不抛异常也不再返回消息，进程会一直抱着一根死端口，必须重启服务才恢复。
-        这里每 `port_check_s` 秒（默认 2s）重枚举一次输入端口：
-
-          - 没有任何名字匹配关键字 → 判定已拔出，关端口、回到重扫；
-          - 名字变了（ALSA 客户端号会变，如 `… MIDI 1 28:0` → `… MIDI 1 32:0`）
-            → 判定重新枚举过，关掉重开。
-
-        返回 True 表示可以继续读，False 表示端口已关、本轮应重新建连。
+        实测（2026-12-06 现场）：拔掉 USB-MIDI 再插回，`iter_pending()` 既不抛异常
+        也不再返回消息，进程会一直抱着一根死端口，必须重启服务才恢复。这里每
+        `port_check_s` 秒（默认 2s）重枚举一次，用"应开的名字集合"减"已开的名字集合"：
+        多的关掉、少的补开。现场是两块踏板各占一路 USB，所以只影响被动的那一路，
+        另一路照常收报文。
         """
-        if self._port is None:
-            return True
         now = time.monotonic()
         if (now - self._last_check) < self.port_check_interval:
-            return True
+            return
         self._last_check = now
         try:
             names = mido.get_input_names()
         except Exception:
             # 枚举本身出错（后端异常）不能当作拔线，否则会无谓地抖动端口
-            return True
-        if not self.keyword:
-            return True                 # 没配关键字无法按名字判定，退回异常路径
-        target = next((n for n in names if self.keyword in n.lower()), None)
-        if target is None:
-            log.warning("MIDI 输入中断：设备已拔出（无端口匹配关键字 %r），"
-                        "每 %.0fs 重扫，插回即恢复", self.keyword, self.rescan_interval)
-            self._close_port()
-            return False
-        if self._port_name and target != self._port_name:
-            log.warning("MIDI 输入端口重新枚举（%s → %s），关闭后重开",
-                        self._port_name, target)
-            self._close_port()
-            return False
-        return True
+            return
+        want = set(self._matching(names))
+        have = set(self._ports)
+        for name in sorted(have - want):
+            log.warning("MIDI 输入断开：%s（剩 %d 路，每 %.0fs 重扫，插回即恢复）",
+                        name, len(have) - 1, self.rescan_interval)
+            self._close_named(name)
+        for name in sorted(want - have):
+            self._open_named(name)
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            if self._port is None and not self._open():
+            if not self._ports and not self._open_all():
                 self._stop.wait(self.rescan_interval)
                 continue
-            if not self._hotplug_check():
-                continue            # 端口刚被关掉，下一轮 _open 会重新枚举
-            try:
-                for msg in self._port.iter_pending():
-                    self._dispatch(msg)
-            except Exception as exc:
-                log.warning("MIDI 输入中断，%s 后重开: %s: %s",
-                            self.rescan_interval, type(exc).__name__, exc)
-                self._close_port()
-                self._stop.wait(self.rescan_interval)
-                continue
+            self._hotplug_check()
+            for name in list(self._ports):
+                port = self._ports.get(name)
+                if port is None:
+                    continue
+                try:
+                    for msg in port.iter_pending():
+                        self._dispatch(msg)
+                except Exception as exc:
+                    log.warning("MIDI 输入端口失效（%s），关闭后重扫: %s: %s",
+                                name, type(exc).__name__, exc)
+                    self._close_named(name)
             self._stop.wait(0.005)      # 5ms 轮询：踩踏到下发 <10ms，远低于人手感知
 
     def _dispatch(self, msg) -> None:
-        if self.channel and not self._unknown_channel_logged:
-            ch = getattr(msg, "channel", None)
-            if isinstance(ch, int) and not is_realtime(msg) and (ch + 1) != self.channel:
-                self._unknown_channel_logged = True
-                log.warning("收到非配置通道的 MIDI（ch%d，配置 ch%d），已忽略；"
-                            "若全部忽略请改 midi_in.channel", ch + 1, self.channel)
+        ch = getattr(msg, "channel", None)
+        if (self.channels and isinstance(ch, int) and not is_realtime(msg)
+                and (ch + 1) not in self.channels and not self._unknown_channel_logged):
+            self._unknown_channel_logged = True
+            log.warning("收到非配置通道的 MIDI（ch%d，配置 %s），已忽略；"
+                        "若全部忽略请改 midi_in.channel", ch + 1, self.channel_label)
 
-        actions = decode(msg, channel=self.channel, updown_mode=self.updown_mode,
-                         passthrough_others=self.passthrough, kpa_channel=self.kpa_channel)
+        actions = decode(msg, channel=self.channels, updown_mode=self.updown_mode,
+                         passthrough_others=self.passthrough, kpa_channel=self.kpa_channel,
+                         fx_slots=self.fx_map)
         for kind, arg in actions:
             if kind == "fx":
                 # 去抖按槽位计（不是按值）：万一踏板把 127/0 成对发，只认第一条。

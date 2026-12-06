@@ -254,8 +254,19 @@ midi:
 #   * 其余 CC（音量、表情踏板等）：原样字节透传给 KPA（send_raw），仅改写通道位。
 midi_in:
   enabled: true                    # 接线改到 Pi 后设 true；不接就是收不到消息（无害）
-  device_name_keyword: "USB MIDI"  # 与 midi.device_name_keyword 同一根线
-  channel: 10                      # 只接受该通道；0 = 不过滤
+  device_name_keyword: "USB MIDI"  # 端口名关键字，可写多个（逗号分隔或 YAML 列表）
+                                   # 两块踏板各占一路 USB、名字不同时写成列表；
+                                   # 留空 = 接收全部输入端口（专用机器最省事）
+  channel: 10                      # 接收通道；0 = 不过滤，也可写 [10, 11] 或 "10,11"
+  fx_map:                          # 效果块 CC → 槽位名（踏板可编程，换踏板只改这里）
+    17: A                          # 默认值是 G-System 的编号，另补了 X / MOD
+    18: B
+    19: C
+    20: D
+    21: X
+    22: MOD
+    27: DLY
+    29: REV
   kpa_channel: 1                   # 透传给 KPA 时改写的目标通道（1-based）
                                    # 必要性：libkp 自己的 CC47/CC50~54 都发在通道 1，
                                    # 且切 slot 有效；照抄 G-System 的 ch10 原始字节会被设备丢弃。

@@ -2137,58 +2137,115 @@ class HotplugTests(unittest.TestCase):
         self.assertTrue(_fb_geometry_changed(base, (1360, 768, 32, 1360)), "色深变了要重建")
         self.assertTrue(_fb_geometry_changed(base, (1360, 768, 16, 1408)), "stride 变了要重建")
 
-    # --- USB-MIDI 热插拔 ------------------------------------------------
-    def _bridge(self, names, keyword="USB MIDI", raises=False):
-        bridge = midi_in.MidiBridge(
-            {"midi_in": {"enabled": True, "device_name_keyword": keyword,
-                         "port_check_s": 0}},
-            lambda k, a: None)
-        bridge._port = FakePort("opened")
-        bridge._port_name = "USB MIDI Interface:USB MIDI Interface MIDI 1 28:0"
-        bridge._last_check = 0.0
-        bridge.ready = True
+    # --- USB-MIDI 热插拔（单路 / 双路） ----------------------------------
+    def _bridge(self, names, keyword="USB MIDI", raises=False, channel=None):
+        conf = {"enabled": True, "device_name_keyword": keyword, "port_check_s": 0}
+        if channel is not None:
+            conf["channel"] = channel
+        bridge = midi_in.MidiBridge({"midi_in": conf}, lambda k, a: None)
 
         def _names():
             if raises:
                 raise RuntimeError("alsa seq 掉了")
             return list(names)
 
-        fake = SimpleNamespace(get_input_names=_names)
+        fake = SimpleNamespace(get_input_names=_names,
+                               open_input=lambda n: FakePort(n))
         original = midi_in.mido
         midi_in.mido = fake
         self.addCleanup(setattr, midi_in, "mido", original)
         return bridge
 
-    def test_port_dead_when_device_gone(self):
-        """拔线后端口必须关掉，否则会一直抱着一根死端口（现场必须重启服务）。"""
-        bridge = self._bridge([])
-        self.assertFalse(bridge._hotplug_check())
-        self.assertIsNone(bridge._port)
-        self.assertFalse(bridge.ready, "ready 必须跟着关，界面上的 MIDI READY 才不撒谎")
+    def test_opens_every_matching_port(self):
+        """两块踏板各一路 USB：两路都匹配就必须都打开，只开第一路等于半块板子失灵。"""
+        bridge = self._bridge(["FootBoard A MIDI 1 28:0", "FootBoard A MIDI 1 29:0"],
+                              keyword="footboard")
+        self.assertTrue(bridge._open_all())
+        self.assertEqual(len(bridge._ports), 2)
+        self.assertTrue(bridge.ready)
 
-    def test_port_kept_when_name_same(self):
-        """端口名没变就不许抖动：每 2s 关一次口会漏报文。"""
-        bridge = self._bridge(["USB MIDI Interface:USB MIDI Interface MIDI 1 28:0"])
-        self.assertTrue(bridge._hotplug_check())
-        self.assertIsNotNone(bridge._port)
+    def test_keyword_can_be_a_list(self):
+        bridge = self._bridge(["Board A MIDI 1 28:0", "Board B MIDI 1 29:0"],
+                              keyword=["board a", "board b"])
+        self.assertTrue(bridge._open_all())
+        self.assertEqual(len(bridge._ports), 2)
+
+    def test_no_keyword_opens_all_inputs(self):
+        """不配关键字 = 专用机器，插上就认（两块踏板名字不同也不用逐个填）。"""
+        bridge = self._bridge(["Foo MIDI 1 28:0", "Bar MIDI 1 29:0"], keyword="")
+        self.assertTrue(bridge._open_all())
+        self.assertEqual(len(bridge._ports), 2)
+
+    def test_one_port_unplugged_keeps_the_other(self):
+        """拔掉一路只关那一路：另一路必须继续收，界面也不能报 MIDI 全断。"""
+        bridge = self._bridge(["Board A MIDI 1 28:0", "Board A MIDI 1 29:0"], keyword="board a")
+        bridge._open_all()
+        gone = "Board A MIDI 1 29:0"
+        midi_in.mido.get_input_names = lambda: ["Board A MIDI 1 28:0"]
+        bridge._last_check = 0.0
+        bridge._hotplug_check()
+        self.assertNotIn(gone, bridge._ports)
+        self.assertIn("Board A MIDI 1 28:0", bridge._ports)
+        self.assertTrue(bridge.ready)
 
     def test_port_reopened_when_client_id_changed(self):
-        """重新插回后 ALSA 客户端号会变（28:0 → 32:0），必须按新端口重开。"""
-        bridge = self._bridge(["USB MIDI Interface:USB MIDI Interface MIDI 1 32:0"])
-        self.assertFalse(bridge._hotplug_check())
-        self.assertIsNone(bridge._port)
+        """插回后 ALSA 客户端号会变（29:0 → 33:0），旧的必须关、新的必须开。"""
+        bridge = self._bridge(["Board A MIDI 1 28:0", "Board A MIDI 1 29:0"], keyword="board a")
+        bridge._open_all()
+        old = bridge._ports["Board A MIDI 1 29:0"]
+        midi_in.mido.get_input_names = lambda: ["Board A MIDI 1 28:0", "Board A MIDI 1 33:0"]
+        bridge._last_check = 0.0
+        bridge._hotplug_check()
+        self.assertTrue(old.closed, "旧端口必须关掉，否则会一直抱着死端口")
+        self.assertIn("Board A MIDI 1 33:0", bridge._ports)
+        self.assertEqual(len(bridge._ports), 2)
 
-    def test_enumeration_error_keeps_port(self):
+    def test_all_ports_gone_clears_ready(self):
+        bridge = self._bridge(["Board A MIDI 1 28:0"], keyword="board a")
+        bridge._open_all()
+        midi_in.mido.get_input_names = lambda: []
+        bridge._last_check = 0.0
+        bridge._hotplug_check()
+        self.assertEqual(bridge._ports, {})
+        self.assertFalse(bridge.ready, "ready 必须跟着关，界面上的 MIDI READY 才不撒谎")
+
+    def test_enumeration_error_keeps_ports(self):
         """枚举本身失败（后端异常）不能判成拔线，否则会无谓抖动。"""
-        bridge = self._bridge([], raises=True)
-        self.assertTrue(bridge._hotplug_check())
-        self.assertIsNotNone(bridge._port)
+        bridge = self._bridge(["Board A MIDI 1 28:0"], keyword="board a")
+        bridge._open_all()
+        port = bridge._ports["Board A MIDI 1 28:0"]
+        midi_in.mido.get_input_names = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        bridge._last_check = 0.0
+        bridge._hotplug_check()
+        self.assertFalse(port.closed)
+        self.assertEqual(len(bridge._ports), 1)
 
-    def test_no_keyword_keeps_port(self):
-        """没配关键字时无法按名字判定，只能退回异常路径。"""
-        bridge = self._bridge([], keyword="")
-        self.assertTrue(bridge._hotplug_check())
-        self.assertIsNotNone(bridge._port)
+    # --- 效果块 CC 映射可配 ----------------------------------------------
+    def test_fx_default_covers_x_and_mod(self):
+        """X / MOD 必须默认有映射：缺的那两个槽只能透传，屏幕就收不到回显。"""
+        self.assertEqual(midi_in.FX_SLOTS[21], "X")
+        self.assertEqual(midi_in.FX_SLOTS[22], "MOD")
+
+    def test_fx_map_overridden_by_config(self):
+        """踏板可编程：把 8 个块排成连续 CC60~67，改配置就生效，不动代码。"""
+        bridge = midi_in.MidiBridge({"midi_in": {"enabled": False, "fx_map": {
+            60: "A", 61: "B", 62: "C", 63: "D", 64: "X", 65: "MOD", 66: "DLY", 67: "REV"}}},
+            lambda k, a: None)
+        self.assertEqual(bridge.fx_map[64], "X")
+        self.assertNotIn(17, bridge.fx_map, "配了 fx_map 就应完全替换默认表")
+        import mido
+        msg = mido.Message("control_change", channel=9, control=64, value=127)
+        self.assertEqual(midi_in.decode(msg, channel=10, fx_slots=bridge.fx_map),
+                         [("fx", ("X", True))])
+
+    def test_channel_list_accepts_several(self):
+        """两块踏板各设一个通道时，channel 可以给列表。"""
+        import mido
+        on_ch10 = mido.Message("control_change", channel=9, control=17, value=127)
+        on_ch11 = mido.Message("control_change", channel=10, control=17, value=0)
+        self.assertEqual(midi_in.decode(on_ch10, channel=[10, 11]), [("fx", ("A", True))])
+        self.assertEqual(midi_in.decode(on_ch11, channel="10,11"), [("fx", ("A", False))])
+        self.assertEqual(midi_in.decode(on_ch11, channel=10), [])
 
 
 if __name__ == "__main__":
