@@ -669,6 +669,36 @@ v1.5.5 之后还剩一个尾巴。2026-11-29 23:43 的排练日志：
 
 **验证**：运行中反复插拔 HDMI 3~5 次，每次都应出现上述两行、画面立即满屏且八个方块齐全；`RECONN` 不受影响（显示与 KPA 链路互不相干）。
 
+**但是：程序只能"跟着 fb 走"，管不了 KMS 选哪个模式。** 现场又发现第二种表现——`/sys/class/graphics/fb0/virtual_size` 报 `1360,768`，屏幕却只显示 1024×768 的残缺画面（右侧 336 列根本没被扫出去）。这次连重启服务都没用，说明 fb 缓冲是 1360×768 而 **CRTC 卡在 1024×768**，纯系统层。
+
+根因：HDMI 热插拔瞬间读不到 EDID 时，KMS 回落到默认 1024×768；此刻 fbdev 缓冲与扫描模式脱节，程序写哪里都不对。
+
+**现场处置（2026-12-06 已验证有效，纯系统配置，不涉及代码）**——把这块屏的 EDID 固化给内核，让它永远读到同一个身份：
+
+```bash
+# 1) 必须在"画面正常"时导出，否则拿到的是全 0 假 EDID
+sudo mkdir -p /lib/firmware/edid
+sudo cp /sys/class/drm/card1-HDMI-A-1/edid /lib/firmware/edid/panel.bin
+ls -l /lib/firmware/edid/panel.bin                # 必须是 256 字节
+od -An -tx1 -N 16 /lib/firmware/edid/panel.bin    # 应以 00 ff ff ff ff ff ff 00 开头
+
+# 2) cmdline.txt 必须单行：这条 sed 在行尾追加，不会换行
+sudo cp /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.pre-edid
+sudo sed -i '1s|$| drm.edid_firmware=HDMI-A-1:edid/panel.bin|' /boot/firmware/cmdline.txt
+cat /boot/firmware/cmdline.txt
+sudo reboot
+```
+
+连接器名以 `ls /sys/class/drm/` 为准——Pi 4 上是 **`card1-HDMI-A-1`**（`card0` 是 v3d 渲染节点，`card1` 才是显示控制器）；内核参数里只写 `HDMI-A-1`，**不带** `card1-` 前缀。
+
+结果：重启后 `virtual_size` 恒为 `1360,768`、`modes` 首项恒为 `1360x768`，反复拔插 10 次画面均为满屏。
+
+三个坑：
+
+1. **顺序不能反**——先重启回正常画面再导 EDID；残缺状态下导出的多半是全 0。
+2. **`sed` 只能跑一次**。现场曾重复执行，cmdline 里出现两段一模一样的 `drm.edid_firmware=…`（内核不报错、行为不变，但很难看）。跑完用 `grep -o 'drm.edid_firmware=[^ ]*' /boot/firmware/cmdline.txt | wc -l` 确认为 `1`。
+3. **这是给屏"撒谎"**：换显示器/接电视时必须回退——`sudo cp /boot/firmware/cmdline.txt.pre-edid /boot/firmware/cmdline.txt && sudo reboot`。若 EDID 那条路走不通，退而求其次用 `video=HDMI-A-1:1360x768@60e` 强制时序（`e` = 强制使能，无 EDID 也按此输出）。
+
 ### 4.18 USB-MIDI 热插拔不重新枚举：等不到异常，就得主动查（v1.6.0）
 
 **现象（2026-12-06 现场）**：拔掉 G-System 的 USB-MIDI 线再插回，踏板全部失效，日志没有任何"中断"，必须 `systemctl restart` 才恢复。
@@ -897,7 +927,7 @@ python selftest.py --seconds 8            # Mock KPA + 假 MIDI + dummy 屏幕�
 | A4 | Stomp 反馈 | KPA 面板手动开关 Delay | G-System 对应 LED 跟随 | **不可达**：同上，硬件/固件限制 |
 | A5 | 调音表 | KPA 打开调音表并弹音 | ≤1s 切调音界面并显示音名；绿色准音区居中，指针落入即转绿（v1.4.5 起不再显示 cents 文字） | 页面切换/音名待测；本机 Head 无 deviance，指针仅动画 |
 | A6 | 断网恢复 | 拔网线 10s 后插回 | 显示断开，≤10s 重连并全量重刷 | **通过（重建 0.25s）**：2026-12-06 21:50:39.473 `网线恢复（断开 5.17s），立即重建会话` → 39.727 建连完成，远快于 10s。屏显 `KPA OFFLINE`/`CABLE UNPLUGGED` 待目视复核 |
-| A7 | MIDI 断开恢复 | 拔 USB-MIDI 再插回 | ≤10s 重开端口并补发全量 CC | **现场发现缺陷 → v1.6.0 已修（待复测）**：拔插后端口不重新枚举、踏板全失效，必须重启服务（`iter_pending()` 不抛异常，重开逻辑挂在 `except` 上永远等不到）。v1.6.0 改为每 2s 主动重枚举，见 4.18 |
+| A7 | MIDI 断开恢复 | 拔 USB-MIDI 再插回 | ≤10s 重开端口并补发全量 CC | **通过（v1.6.0 现场复测）**：v1.5.6 及以前拔插后端口不重新枚举、踏板全失效，必须重启服务（`iter_pending()` 不抛异常，重开逻辑挂在 `except` 上永远等不到）；v1.6.0 改为每 2s 主动重枚举（4.18）后，插回即自动恢复、踩踏生效，无需重启 |
 | A8 | 进程自愈 | `sudo systemctl kill -s SIGSEGV kpa-sync` | ≤5s 自启并恢复 | **通过（约 2s）**：2026-12-06 21:53，pid 787 被 SIGSEGV 后由 `Restart=always`/`RestartSec=2` 拉起 pid 900（21:53:20.994），屏幕恢复完整状态 |
 | A9 | 参数可配 | 改任一 CC 号或 IP 后重启 | 生效且无需改代码 | **通过**：2026-12-06 21:53 把 `midi_in.channel` 10→11 后重启，日志打印 `接收通道 11`；还原为 10 后回 `接收通道 10`。全程未改代码 |
 | A10 | 长稳 | 连续运行 4 小时 | 内存增长 <50MB，无掉线累积、无日志爆量 | **通过（138h39m，四项阈值均满足）**：2026-11-30 00:05 → 12-05 18:44 单进程连续运行，`RECONN`=0、`reconnecting`/`会话结束`/`无应答`=0、`写入未生效`=0、对账漂移=0，保活 350 次无缺行，日志无爆量。内存四点：32h52m **60912KB** → 47h42m **61072KB** → 95h17m **67056KB** → 138h39m **67128KB**（全程 +6.2MB，远低于 50MB 阈值）；`VmHWM` 恒等于 `VmRSS`，无"涨上去又降回"的锯齿。**末段 43h22m 仅 +72KB（≈1.7KB/h），已收敛** |
