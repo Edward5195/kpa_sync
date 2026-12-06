@@ -352,6 +352,10 @@ class MidiBridge:
         self._unknown_channel_logged = False
         # 效果块去抖：同一槽位 fx_debounce 内的重复报文只下发一次。
         self._fx_last: dict[str, float] = {}
+        # 收到的踏板报文计数（按下+松开都算）：主循环据此让 LED 端全量重钉一次。
+        # 松开事件在 decode() 里是被丢弃的（对 KPA 无意义），但"踏板刚清过灯"这件事
+        # 恰恰要靠它才知道，所以计数放在 decode 之前、通道过滤之后。
+        self._input_seq = 0
 
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -483,13 +487,26 @@ class MidiBridge:
                     self._close_named(name)
             self._stop.wait(0.005)      # 5ms 轮询：踩踏到下发 <10ms，远低于人手感知
 
+    # ------------------------------------------------------------------
+    def consume_input_seq(self) -> int:
+        """返回并清零"收到过几批踏板报文"，主循环据此重钉 LED 状态。"""
+        seq = self._input_seq
+        self._input_seq = 0
+        return seq
+
     def _dispatch(self, msg) -> None:
         ch = getattr(msg, "channel", None)
         if (self.channels and isinstance(ch, int) and not is_realtime(msg)
-                and (ch + 1) not in self.channels and not self._unknown_channel_logged):
-            self._unknown_channel_logged = True
-            log.warning("收到非配置通道的 MIDI（ch%d，配置 %s），已忽略；"
-                        "若全部忽略请改 midi_in.channel", ch + 1, self.channel_label)
+                and (ch + 1) not in self.channels):
+            if not self._unknown_channel_logged:
+                self._unknown_channel_logged = True
+                log.warning("收到非配置通道的 MIDI（ch%d，配置 %s），已忽略；"
+                            "若全部忽略请改 midi_in.channel", ch + 1, self.channel_label)
+            return
+
+        # 记一次"踏板刚动过"（按下/松开都算），供 LED 端做全量重钉。
+        if getattr(msg, "type", "") in ("control_change", "program_change"):
+            self._input_seq += 1
 
         actions = decode(msg, channel=self.channels, updown_mode=self.updown_mode,
                          passthrough_others=self.passthrough, kpa_channel=self.kpa_channel,

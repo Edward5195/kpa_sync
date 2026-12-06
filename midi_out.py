@@ -54,65 +54,161 @@ class MidiSender:
         self.slot_pc_offset = int(self.cfg.get("slot_pc_offset", 0) or 0)
         self._last_slot_pc: int | None = None
 
-        self._port = None
-        self._last: dict[int, int] = {}
+        # 多路输出：两块踏板各占一路 USB，同一份灯状态要发给每一路。
+        # 端口名 → port；last_value 按路分开记，某一路拔插后只需补发那一路。
+        self._ports: dict[str, object] = {}
+        self._last: dict[str, dict[int, int]] = {}
         self._last_pc: int | None = None
         self._next_scan = 0.0
         self._reopened = False
 
+        # 重发确认（三重保险，全部绕过去重缓存）：
+        # 现场 2026-12-07：踏板固件在"按键抬起"时会把刚点亮的灯清掉，而 Pi 的 CC 往往
+        # 早于抬起到达 -> 灯亮一下又被清掉 -> 表现为"有时亮、有时不亮"。
+        #   ① 变化后按 reassert_ms 间隔连发 reassert_times 次（覆盖人手按住的时长）；
+        #   ② 收到踏板任何报文（按下/松开）后，延迟 reassert_input_delay_ms 再全量重发
+        #      一次 —— 抬起清灯发生在它自己固件里，我们从"收到抬起报文"倒推重钉，
+        #      比任何固定延时都准，也不怕按住多久；
+        #   ③ 顺带修掉"踩的是当前 slot"这种没有状态变化、因而 ①②都触发不了的情况，
+        #      因为踏板照样会发报文，②就会补发。
+        self.reassert_ms = max(0, int(self.cfg.get("reassert_ms", 300) or 0))
+        self.reassert_times = max(1, int(self.cfg.get("reassert_times", 6) or 1))
+        self.reassert_on_input = bool(self.cfg.get("reassert_on_input", True))
+        self.reassert_input_delay_ms = max(
+            0, int(self.cfg.get("reassert_input_delay_ms", 120) or 0))
+        self._reassert: dict[int, int] = {}
+        self._reassert_at = 0.0
+        self._reassert_left = 0
+        self._full_queue: list[float] = []   # 收到踏板报文后的全量重发时刻表
+        self._log_led = bool(self.cfg.get("log_led", False))
+
         if mido is None:
             log.error("mido 未安装，MIDI 输出不可用: %s", _MIDO_IMPORT_ERROR)
         else:
-            self._open_port()
+            self._rescan()
 
     # ------------------------------------------------------------------
     def _matches(self, name: str) -> bool:
-        return (not self.keyword) or (self.keyword.lower() in name.lower())
+        low = name.lower()
+        # 自家的监听客户端和 ALSA 的 Midi Through 都不是踏板：关键字留空时
+        # 它们会一起命中，往那儿发等于把灯发进虚空（Midi Through 还可能自环）。
+        if "midi through" in low or "rtmidi" in low:
+            return False
+        return (not self.keyword) or (self.keyword.lower() in low)
 
-    def _open_port(self) -> bool:
+    def _rescan(self) -> bool:
+        """枚举 → 多退少补：新出现的打开、消失的关掉，两路互不影响。"""
         if mido is None:
             return False
         try:
             names = mido.get_output_names()
         except Exception as exc:
             log.error("枚举 MIDI 输出端口失败: %s", exc)
-            names = []
-        for name in names:
-            if not self._matches(name):
+            return bool(self._ports)
+        want = [n for n in names if self._matches(n)]
+        for name in list(self._ports):
+            if name not in want:
+                log.warning("MIDI 输出断开：%s（剩 %d 路，每 %.0fs 重扫）",
+                            name, len(self._ports) - 1, self.rescan_interval)
+                self._close_named(name)
+        opened = False
+        for name in want:
+            if name in self._ports:
                 continue
             try:
                 port = mido.open_output(name)
             except Exception as exc:
-                log.error("打开 MIDI 端口 %s 失败: %s", name, exc)
+                log.error("打开 MIDI 输出 %s 失败: %s", name, exc)
                 continue
-            self._port = port
-            self._last.clear()          # 强制补发全量
-            self._last_pc = None
+            self._ports[name] = port
+            self._last[name] = {}
+            opened = True
+            log.warning("MIDI 输出已连接：%s（共 %d 路）", name, len(self._ports))
+        if opened:
+            self._last_pc = None            # 新开的一路要补发全量
             self._last_slot_pc = None
             self._reopened = True
-            log.warning("MIDI 端口已打开: %s", name)
-            return True
-        self._port = None
-        return False
+        return bool(self._ports)
+
+    def _close_named(self, name: str) -> None:
+        port = self._ports.pop(name, None)
+        self._last.pop(name, None)
+        if port is None:
+            return
+        try:
+            port.close()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     def tick(self) -> None:
-        """主循环调用：检查端口存活性与重扫，保证插回后无需状态变化也能恢复。"""
-        if self._port is not None:
-            try:
-                if bool(getattr(self._port, "closed", False)):
-                    log.warning("MIDI 端口已关闭，准备重扫")
-                    self._port = None
-                    self._last.clear()
-            except Exception:
-                self._port = None
-                self._last.clear()
+        """主循环调用：定期重枚举，保证插回后无需状态变化也能恢复。
 
-        if self._port is None:
-            now = time.monotonic()
-            if now >= self._next_scan:
-                self._next_scan = now + max(self.rescan_interval, 0.5)
-                self._open_port()
+        与 4.18 同一个教训：端口对象在设备消失后不一定抛异常，
+        所以不能靠 `closed` 标志判断，必须主动重扫（默认每 5s）。
+        另外负责到点的"重发确认"（见 __init__ 里的 reassert_ms）。
+        """
+        now = time.monotonic()
+        dropped = False
+        for name in list(self._ports):          # 先摘掉已关闭的，再重扫补位
+            try:
+                closed = bool(getattr(self._ports[name], "closed", False))
+            except Exception:
+                closed = True
+            if closed:
+                log.warning("MIDI 输出端口已关闭：%s", name)
+                self._close_named(name)
+                dropped = True
+        if dropped or now >= self._next_scan:
+            self._next_scan = now + max(self.rescan_interval, 0.5)
+            self._rescan()
+        while self._full_queue and now >= self._full_queue[0]:
+            self._full_queue.pop(0)
+            self._resend_all()
+        if self._reassert and now >= self._reassert_at:
+            pending = dict(self._reassert)
+            self._reassert_left -= 1
+            if self._reassert_left > 0 and self.reassert_ms:
+                self._reassert_at = now + self.reassert_ms / 1000.0
+            else:
+                self._reassert = {}
+            for cc, value in pending.items():
+                self._send_cc_force(cc, value)
+
+    def note_pedal_input(self) -> None:
+        """主循环调用：收到踏板报文（按下或松开）后安排全量重发。
+
+        踏板固件在"按键抬起"时清灯，它发完报文我们就知道该重钉了。这里不立即发，
+        留 `reassert_input_delay_ms` 让它先把自己的灯处理完，避免抢在前面又被清掉；
+        再多补一枪（+350ms）兜住固件异步刷灯的少数情况。队列按"新事件覆盖旧队列"
+        处理：一次踩踏会先来按下、再来松开，最后那枪正好落在松开之后。
+        """
+        if not self.reassert_on_input or not self._ports:
+            return
+        now = time.monotonic()
+        delay = self.reassert_input_delay_ms / 1000.0
+        self._full_queue = [now + delay, now + delay + 0.35]
+
+    def _resend_all(self) -> None:
+        """把每一路当前认为的灯状态原样再发一遍（绕过去重缓存）。"""
+        if not self._ports:
+            return
+        if self._log_led:
+            log.warning("LED 全量重发（%d 路）：%s", len(self._ports),
+                        ", ".join(f"CC{cc}={v}" for cc, v in sorted(
+                            self._last.get(next(iter(self._ports)), {}).items())))
+        for name in list(self._ports):
+            port = self._ports.get(name)
+            if port is None:
+                continue
+            for cc, value in list(self._last.get(name, {}).items()):
+                try:
+                    port.send(mido.Message("control_change", channel=self.channel,
+                                           control=cc, value=value))
+                except Exception as exc:
+                    log.error("重发 CC %d 失败（%s），关闭该路等待重扫: %s", cc, name, exc)
+                    self._close_named(name)
+                    break
 
     def consume_reopened(self) -> bool:
         """返回并清除“端口刚打开”标志，主循环据此请求全量状态补发。"""
@@ -122,29 +218,68 @@ class MidiSender:
 
     @property
     def ready(self) -> bool:
-        return self._port is not None
+        return bool(self._ports)
 
     # ------------------------------------------------------------------
-    def _send_cc(self, cc: int, value: int) -> None:
-        if self._port is None:
-            return
+    def _broadcast(self, msg) -> None:
+        for name in list(self._ports):
+            port = self._ports.get(name)
+            if port is None:
+                continue
+            try:
+                port.send(msg)
+            except Exception as exc:
+                log.error("发送 %s 失败（%s），关闭该路等待重扫: %s", msg, name, exc)
+                self._close_named(name)
+
+    def _send_cc(self, cc: int, value: int) -> bool:
+        """按去重规则发送；返回"是否真的发出去了"。"""
+        if not self._ports:
+            return False
         value = max(0, min(127, int(value)))
-        if self._last.get(cc) == value:
-            return                      # 核心去重：防止 libkp 全量推送刷灯
-        msg = mido.Message(
-            "control_change",
-            channel=self.channel,
-            control=cc,
-            value=value,
-        )
-        self._port.send(msg)
-        self._last[cc] = value
+        msg = None
+        sent = False
+        for name in list(self._ports):
+            port = self._ports.get(name)
+            if port is None:
+                continue
+            last = self._last.setdefault(name, {})
+            if last.get(cc) == value:
+                continue                # 核心去重：防止 libkp 全量推送刷灯
+            if msg is None:
+                msg = mido.Message("control_change", channel=self.channel,
+                                    control=cc, value=value)
+            try:
+                port.send(msg)
+                last[cc] = value
+                sent = True
+            except Exception as exc:
+                log.error("发送 CC %d 失败（%s），关闭该路等待重扫: %s", cc, name, exc)
+                self._close_named(name)
+        return sent
+
+    def _send_cc_force(self, cc: int, value: int) -> None:
+        """绕过去重强发一次（重发确认用）。`_last` 照旧更新，不影响后续去重。"""
+        if not self._ports:
+            return
+        msg = mido.Message("control_change", channel=self.channel,
+                           control=cc, value=max(0, min(127, int(value))))
+        for name in list(self._ports):
+            port = self._ports.get(name)
+            if port is None:
+                continue
+            try:
+                port.send(msg)
+                self._last.setdefault(name, {})[cc] = max(0, min(127, int(value)))
+            except Exception as exc:
+                log.error("重发 CC %d 失败（%s），关闭该路等待重扫: %s", cc, name, exc)
+                self._close_named(name)
 
     # ------------------------------------------------------------------
     def send_state_change(self, change: dict) -> None:
-        if self._port is None:
+        if not self._ports:
             self.tick()
-            if self._port is None:
+            if not self._ports:
                 return
 
         messages: list[tuple[int, int]] = []
@@ -173,38 +308,39 @@ class MidiSender:
             if key in self.mapping:
                 messages.append((self.mapping[key], 127 if on else 0))
 
+        sent: dict[int, int] = {}
         for cc, value in messages:
-            try:
-                self._send_cc(cc, value)
-            except Exception as exc:
-                log.error("发送 CC %d 失败，关闭端口等待重扫: %s", cc, exc)
-                self._drop_port()
-                return
+            if self._send_cc(cc, value):
+                sent[cc] = value
 
         # P1：调音表锁脚钉
         lock_cc = int(self.cfg.get("tuner_lock_cc", 0) or 0)
         if lock_cc and "tuner_active" in change:
             lock_value = int(self.cfg.get("tuner_lock_value", 127))
-            try:
-                self._send_cc(lock_cc, lock_value if change["tuner_active"] else 0)
-            except Exception as exc:
-                log.error("发送调音锁 CC 失败: %s", exc)
-                self._drop_port()
+            if self._send_cc(lock_cc, lock_value if change["tuner_active"] else 0):
+                sent[lock_cc] = lock_value if change["tuner_active"] else 0
+
+        if sent and self.reassert_ms:
+            # 到点再原样重发：固件在"按键抬起"清灯时靠这一下把灯钉回正确状态。
+            # 按住时间不定，所以连发 reassert_times 次（默认 300ms × 6 ≈ 1.8s）。
+            self._reassert = sent
+            self._reassert_left = self.reassert_times
+            self._reassert_at = time.monotonic() + self.reassert_ms / 1000.0
+        if sent and self._log_led:
+            log.warning("LED 同步：%s（%d 路）",
+                        ", ".join(f"CC{cc}={v}" for cc, v in sorted(sent.items())),
+                        len(self._ports))
 
     # ------------------------------------------------------------------
     def send_program_change(self, perf: int) -> None:
         """P1：Performance 变化时发送 PC，program = perf - 1。"""
-        if not self.cfg.get("send_program_change") or self._port is None:
+        if not self.cfg.get("send_program_change") or not self._ports:
             return
-        try:
-            program = max(0, min(127, int(perf) - 1))
-            if self._last_pc == program:
-                return
-            self._port.send(mido.Message("program_change", channel=self.channel, program=program))
-            self._last_pc = program
-        except Exception as exc:
-            log.error("发送 Program Change 失败: %s", exc)
-            self._drop_port()
+        program = max(0, min(127, int(perf) - 1))
+        if self._last_pc == program:
+            return
+        self._broadcast(mido.Message("program_change", channel=self.channel, program=program))
+        self._last_pc = program
 
     # ------------------------------------------------------------------
     def send_slot_pc(self, slot: int) -> None:
@@ -213,7 +349,7 @@ class MidiSender:
         G-System 收到 PC 会切到对应预设，预设内保存的效果状态带动踏板 LED。
         带去重（同一 program 不重发），端口重开时自动补发。
         """
-        if not self.slot_pc_mode or self._port is None:
+        if not self.slot_pc_mode or not self._ports:
             return
         slot = int(slot or 0)
         if slot <= 0:
@@ -221,27 +357,14 @@ class MidiSender:
         program = max(0, min(127, slot - 1 + self.slot_pc_offset))
         if self._last_slot_pc == program:
             return
-        try:
-            self._port.send(mido.Message("program_change", channel=self.channel, program=program))
-            self._last_slot_pc = program
-            log.info("Slot %d -> PC program %d 已发送", slot, program)
-        except Exception as exc:
-            log.error("发送 Slot PC 失败: %s", exc)
-            self._drop_port()
+        self._broadcast(mido.Message("program_change", channel=self.channel, program=program))
+        self._last_slot_pc = program
+        log.info("Slot %d -> PC program %d 已发送", slot, program)
 
     # ------------------------------------------------------------------
-    def _drop_port(self) -> None:
-        self._port = None
-        self._last.clear()
-        self._next_scan = time.monotonic() + max(self.rescan_interval, 0.5)
-
     def close(self) -> None:
-        if self._port is not None:
-            try:
-                self._port.close()
-            except Exception:
-                pass
-            self._port = None
+        for name in list(self._ports):
+            self._close_named(name)
 
 
 class NullSender:
@@ -269,6 +392,9 @@ class NullSender:
         pass
 
     def send_slot_pc(self, slot: int) -> None:
+        pass
+
+    def note_pedal_input(self) -> None:
         pass
 
     def close(self) -> None:

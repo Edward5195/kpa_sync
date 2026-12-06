@@ -316,6 +316,12 @@ def main(argv: list[str] | None = None) -> int:
                 if "perf" in change and midi_cfg.get("send_program_change"):
                     midi.send_program_change(int(change["perf"] or 0))
 
+            # 2b) 踏板动过（按下/松开）-> 让 LED 端稍后全量重钉一次。
+            #     踏板固件在"抬起"时清灯，靠这条把灯补回来；也覆盖"踩的是当前 slot、
+            #     状态根本没变化"的情况（那种情况 2) 不会发任何 CC）。
+            if bridge.enabled and bridge.consume_input_seq():
+                midi.note_pedal_input()
+
             # 3) 状态变化或心跳触发重绘
             now = time.monotonic()
             if state.take_dirty() or (now - last_draw) >= redraw_interval:

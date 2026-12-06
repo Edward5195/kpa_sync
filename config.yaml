@@ -240,6 +240,20 @@ midi:
   # 例：slot1 要切到 G-System 的预设 1（program 0）-> offset 0；要切到预设 6（program 5）-> offset 5。
   slot_pc_offset: 0
 
+  # 重发确认：发完再过 N 毫秒把同一批 CC 原样重发一次（绕过去重）。
+  # 现场 2026-12-07：从踏板上切 slot 时，Pi 的 CC 往往早于"按键抬起"到达，
+  # 踏板固件在抬起时把刚点亮的灯清掉 → 表现为"有时亮、有时不亮"。300ms 足够盖住
+  # 一次按键动作，又不会让人眼看到两次切换。0 = 关闭。
+  reassert_ms: 300
+  # 连发次数：按住超过 300ms 的踩踏也能盖住（300ms × 6 ≈ 1.8s）。
+  reassert_times: 6
+  # 收到踏板任何报文（按下或松开）后，再全量重发一次灯状态。
+  # 这一条比固定延时可靠：抬起清灯发生在踏板固件里，我们一收到它发来的报文就补钉，
+  # 按住多久都不怕；顺带覆盖"踩的是当前 slot、状态没变化"的情况。false = 关闭。
+  reassert_on_input: true
+  reassert_input_delay_ms: 120    # 让固件先处理完自己的灯，再吃我们的重发
+  log_led: false                  # true = 每次灯同步/全量重发都打一行日志（排查用）
+
 # ---- MIDI 输入桥接：G-System 的 MIDI OUT 接到 Pi 的 USB-MIDI IN ----
 # 2026-11-28 现场抓包确认 G-System 发的是标准 KPA CC 表（ch10）：
 #   CC17/18/19/20 = 效果块 A~D   CC27 = Delay   CC29 = Reverb
@@ -377,13 +391,13 @@ cc_mapping:
   d:
     cc: 20                         # LOOP3 / Switch 5 / Stomp D / Toggle
   x:
-    cc: 110                        # G-System 无对应踏板，保留不生效
+    cc: 22                         # 官方 22=X；自制踏板 SW12（G-System 时代是 110，无对应键）
   delay:
     cc: 27                         # DELAY / Switch 9 / Toggle
   reverb:
     cc: 29                         # REVERB / Switch 10 / Toggle
   mod:
-    cc: 105                        # MOD / Switch 6 未配功能，保留不生效
+    cc: 24                         # 官方 24=MOD；自制踏板 SW13（G-System 时代是 105，无对应键）
   morph:
     cc: 106                        # 0~127，G-System 无对应踏板，保留不生效
 

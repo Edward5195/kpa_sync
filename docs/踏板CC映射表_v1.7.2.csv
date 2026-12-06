@@ -1,0 +1,21 @@
+﻿踏板,键号,功能,CC,按下值,松开值,按键模式（踏板侧）,软件侧动作,屏幕回显,备注
+A,SW1,TAP,30,127,0（可发，会被忽略）,Momentary / Press-only,tap_tempo,拍灯跟设备脉冲,打拍定速
+A,SW2,LOOPER（Undo/Redo）,80,127,0,Momentary,"宏：Pi 代发 NRPN 99=125,98=93,06=0,38=1（松开 38=0）",无回显,CC80 官方未定义，专供本宏；踏板直插 KPA 时此键无效
+A,SW3,Record/Play,81,127,0,Momentary（必须）,原样透传 → KPA Looper Start,无回显,KPA 按按住时长区分点动/自锁，release 必须发 0
+A,SW4,Stop/Delete,82,127,0,Momentary（必须）,原样透传 → KPA Looper Stop,无回显,连踩 3 次 = Erase 当前循环
+A,SW5,TUNER,31,127,不发送（或 127；绝不可 0）,Toggle（必须）,tuner_mode(),切到 TUNER 页,必须自锁；若松手发 0 会立即关闭调音表
+A,SW6,PREV,49,127,0（可发，会被忽略）,Press-only,step_bank(-1) 整组,Perf/Slot 全刷,官方 49=Down=上一组；现场实测 A 板此键发 49；值必须 ≥64；本工程拦截，不透传给 KPA
+A,SW7,A,17,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(A),A 方块,按值下发 + 回读确认 + 4s 对账
+A,SW8,B,18,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(B),B 方块,
+A,SW9,C,19,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(C),C 方块,
+A,SW10,D,20,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(D),D 方块,
+B,SW11,NEXT,48,127,0（可发，会被忽略）,Press-only,step_bank(+1) 整组,Perf/Slot 全刷,官方 48=Up=下一组；现场实测 B 板此键发 48；与 SW6 相邻便于成对踩
+B,SW12,X,22,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(X),X 方块,官方编号 22=X（21 未定义）
+B,SW13,MOD,24,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(MOD),MOD 方块,官方编号 24=MOD
+B,SW14,DLY,27,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(DLY),DLY 方块,27=带 spillover（26 不带）
+B,SW15,REV,29,127,不发送（或 127；绝不可 0）,Toggle（必须）,set_effect_enabled(REV),REV 方块,29=带 spillover（28 不带）
+B,SW16,Preset1,50,127,0（可发，会被忽略）,Press-only,select_slot(1),Slot 方块 1,本组第 1 个音色
+B,SW17,Preset2,51,127,0（可发，会被忽略）,Press-only,select_slot(2),Slot 方块 2,
+B,SW18,Preset3,52,127,0（可发，会被忽略）,Press-only,select_slot(3),Slot 方块 3,
+B,SW19,Preset4,53,127,0（可发，会被忽略）,Press-only,select_slot(4),Slot 方块 4,
+B,SW20,Preset5,54,127,0（可发，会被忽略）,Press-only,select_slot(5),Slot 方块 5,

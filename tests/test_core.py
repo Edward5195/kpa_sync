@@ -306,6 +306,125 @@ class MidiTests(unittest.TestCase):
         sender.send_state_change({"slot": 2})
         self.assertEqual([getattr(m, "program", None) for m in port.sent], [6])
 
+    def test_multi_port_broadcast(self):
+        """两块踏板各一路：同一份灯状态发给每一路，同名不同 client 也能区分。"""
+        self.fake.names = ["MIDI Adapter:MIDI Adapter MIDI 1 20:0",
+                           "MIDI Adapter:MIDI Adapter MIDI 1 32:0"]
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["device_name_keyword"] = "MIDI Adapter"
+        sender = midi_out.MidiSender(cfg)
+        self.assertTrue(sender.ready)
+        self.assertEqual(len(self.fake.ports), 2)
+        sender.send_state_change({"stomps": {"a": True}})
+        for port in self.fake.ports:
+            self.assertEqual([(m.control, m.value) for m in port.sent], [(17, 127)])
+
+    def test_second_port_hotplug(self):
+        """第二路后插上：只给新路补发全量，已在的那路不重发。"""
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["device_name_keyword"] = "MIDI Adapter"
+        self.fake.names = ["MIDI Adapter:MIDI Adapter MIDI 1 20:0"]
+        sender = midi_out.MidiSender(cfg)
+        first = self.fake.ports[0]
+        sender.send_state_change({"slot": 1})
+        before = len(first.sent)
+        self.assertEqual(before, 5)
+
+        self.fake.names.append("MIDI Adapter:MIDI Adapter MIDI 1 32:0")
+        sender._next_scan = 0.0
+        sender.tick()
+        self.assertTrue(sender.consume_reopened())
+        second = self.fake.ports[-1]
+        sender.send_state_change({"slot": 1})
+        self.assertEqual(len(second.sent), 5)        # 新路补发全量
+        self.assertEqual(len(first.sent), before)    # 老路值未变，一条不重发
+
+    def test_skip_midi_through_and_own_client(self):
+        """关键字留空时也不能往 Midi Through / 自家监听客户端发（会自环）。"""
+        self.fake.names = ["Midi Through:Midi Through Port-0 14:0",
+                           "RtMidiIn Client:RtMidi input 128:0",
+                           "MIDI Adapter:MIDI Adapter MIDI 1 20:0"]
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["device_name_keyword"] = ""
+        sender = midi_out.MidiSender(cfg)
+        self.assertEqual(len(self.fake.ports), 1)
+        self.assertIn("MIDI Adapter", self.fake.ports[0].name)
+
+    def test_reassert_resends_after_delay(self):
+        """到点原样重发一次（绕过去重），把被固件清掉的灯钉回去。"""
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["reassert_ms"] = 300
+        sender = midi_out.MidiSender(cfg)
+        port = self.fake.ports[0]
+        sender.send_state_change({"slot": 2})
+        self.assertEqual(len(port.sent), 5)
+        sender.tick()
+        self.assertEqual(len(port.sent), 5)           # 还没到点
+        sender._reassert_at = 0.0
+        sender.tick()
+        self.assertEqual(len(port.sent), 10)          # 重发一轮
+        self.assertEqual([(m.control, m.value) for m in port.sent[5:]],
+                         [(50, 0), (51, 127), (52, 0), (53, 0), (54, 0)])
+
+    def test_reassert_can_be_disabled(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["reassert_ms"] = 0
+        sender = midi_out.MidiSender(cfg)
+        port = self.fake.ports[0]
+        sender.send_state_change({"slot": 2})
+        sender._reassert_at = 0.0
+        sender.tick()
+        self.assertEqual(len(port.sent), 5)
+
+    def test_reassert_repeats_for_long_press(self):
+        """按住超过 reassert_ms 时不能只补一枪：连发 reassert_times 轮。"""
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["reassert_ms"] = 300
+        cfg["midi"]["reassert_times"] = 3
+        sender = midi_out.MidiSender(cfg)
+        port = self.fake.ports[0]
+        sender.send_state_change({"slot": 2})
+        for _ in range(3):
+            sender._reassert_at = 0.0
+            sender.tick()
+        self.assertEqual(len(port.sent), 5 + 3 * 5)
+        sender._reassert_at = 0.0
+        sender.tick()                                  # 第 4 次不该再发
+        self.assertEqual(len(port.sent), 5 + 3 * 5)
+
+    def test_pedal_input_triggers_full_resend(self):
+        """踩踏板（含"踩的是当前 slot、状态没变"）后全量重钉一次灯。"""
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["reassert_input_delay_ms"] = 120
+        sender = midi_out.MidiSender(cfg)
+        port = self.fake.ports[0]
+        sender.send_state_change({"slot": 3})
+        n = len(port.sent)
+        self.assertEqual(n, 5)
+
+        sender.note_pedal_input()
+        self.assertEqual(len(sender._full_queue), 2)   # 两枪：+120ms / +470ms
+        sender.tick()
+        self.assertEqual(len(port.sent), n)            # 延迟未到，不发
+
+        sender._full_queue = [0.0]
+        sender.tick()
+        self.assertEqual(len(port.sent), n + 5)        # 全量重发
+        self.assertEqual([(m.control, m.value) for m in port.sent[n:]],
+                         [(50, 0), (51, 0), (52, 127), (53, 0), (54, 0)])
+
+    def test_pedal_input_resend_can_be_disabled(self):
+        cfg = copy.deepcopy(self.cfg)
+        cfg["midi"]["reassert_on_input"] = False
+        sender = midi_out.MidiSender(cfg)
+        port = self.fake.ports[0]
+        sender.send_state_change({"slot": 3})
+        n = len(port.sent)
+        sender.note_pedal_input()
+        self.assertEqual(sender._full_queue, [])       # 没安排重发
+        sender.tick()
+        self.assertEqual(len(port.sent), n)
+
     def test_reopen_triggers_full_resend(self):
         sender = midi_out.MidiSender(self.cfg)
         self.assertTrue(sender.consume_reopened())
@@ -316,7 +435,8 @@ class MidiTests(unittest.TestCase):
         port.closed = True
         sender.tick()
         self.assertTrue(sender.consume_reopened())
-        self.assertEqual(sender._last, {})          # 补发全量前的去重缓存已清空
+        # 补发全量前的去重缓存已清空（多路时按端口分开记，全部为空）
+        self.assertEqual([len(v) for v in sender._last.values()], [0])
         self.assertFalse(sender.consume_reopened())
 
 
