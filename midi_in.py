@@ -190,11 +190,16 @@ class MidiBridge:
         self.fx_debounce = max(0.0, float(conf.get("fx_debounce_ms", 300)) / 1000.0)
         self.passthrough = bool(conf.get("passthrough_others", True))
         self.rescan_interval = max(1.0, float(conf.get("rescan_interval_s", 5.0)))
+        # USB 热插拔检测周期：端口对象不会因为设备消失而报错（实测 2026-12-06），
+        # 只能主动重枚举输入端口才能发现"拔了又插回来"。
+        self.port_check_interval = max(0.5, float(conf.get("port_check_s", 2.0)))
         self.on_action = on_action
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._port = None
+        self._port_name = ""
+        self._last_check = 0.0
         self.ready = False
         self._last_error = ""
         self._unknown_channel_logged = False
@@ -236,6 +241,8 @@ class MidiBridge:
             return False
         try:
             self._port = mido.open_input(target)
+            self._port_name = target
+            self._last_check = time.monotonic()
             self.ready = True
             self._last_error = ""
             log.warning("MIDI 输入已连接：%s（接收通道 %s，Up/Down=%s，透传改写为 KPA 通道 %s）",
@@ -248,6 +255,7 @@ class MidiBridge:
 
     def _close_port(self) -> None:
         self.ready = False
+        self._port_name = ""
         if self._port is None:
             return
         try:
@@ -263,11 +271,52 @@ class MidiBridge:
             log.warning("MIDI 输入：%s", text)
 
     # ------------------------------------------------------------------
+    def _hotplug_check(self) -> bool:
+        """USB 热插拔检测：端口对象不会因设备消失而报错，只能主动重枚举。
+
+        实测（2026-12-06 现场）：拔掉 G-System 的 USB-MIDI 再插回，`iter_pending()`
+        既不抛异常也不再返回消息，进程会一直抱着一根死端口，必须重启服务才恢复。
+        这里每 `port_check_s` 秒（默认 2s）重枚举一次输入端口：
+
+          - 没有任何名字匹配关键字 → 判定已拔出，关端口、回到重扫；
+          - 名字变了（ALSA 客户端号会变，如 `… MIDI 1 28:0` → `… MIDI 1 32:0`）
+            → 判定重新枚举过，关掉重开。
+
+        返回 True 表示可以继续读，False 表示端口已关、本轮应重新建连。
+        """
+        if self._port is None:
+            return True
+        now = time.monotonic()
+        if (now - self._last_check) < self.port_check_interval:
+            return True
+        self._last_check = now
+        try:
+            names = mido.get_input_names()
+        except Exception:
+            # 枚举本身出错（后端异常）不能当作拔线，否则会无谓地抖动端口
+            return True
+        if not self.keyword:
+            return True                 # 没配关键字无法按名字判定，退回异常路径
+        target = next((n for n in names if self.keyword in n.lower()), None)
+        if target is None:
+            log.warning("MIDI 输入中断：设备已拔出（无端口匹配关键字 %r），"
+                        "每 %.0fs 重扫，插回即恢复", self.keyword, self.rescan_interval)
+            self._close_port()
+            return False
+        if self._port_name and target != self._port_name:
+            log.warning("MIDI 输入端口重新枚举（%s → %s），关闭后重开",
+                        self._port_name, target)
+            self._close_port()
+            return False
+        return True
+
     def _run(self) -> None:
         while not self._stop.is_set():
             if self._port is None and not self._open():
                 self._stop.wait(self.rescan_interval)
                 continue
+            if not self._hotplug_check():
+                continue            # 端口刚被关掉，下一轮 _open 会重新枚举
             try:
                 for msg in self._port.iter_pending():
                     self._dispatch(msg)

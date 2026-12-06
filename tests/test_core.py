@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import kpa_client
 import main as app_main
+import midi_in
 import midi_out
 from state import AppState
 
@@ -2117,6 +2118,77 @@ class StompReconcileTests(unittest.TestCase):
         client, model = asyncio.run(run_case())
         self.assertEqual(model.calls, [], "快照已对齐就不该再发 $41 读请求")
         self.assertNotIn("A", client._stomp_local, "对齐即交还控制权")
+
+
+class HotplugTests(unittest.TestCase):
+    """2026-12-06 现场两个热插拔问题：HDMI 分辨率错、USB-MIDI 不重新枚举。
+
+    两者的共同点都是"设备层变了，进程里的旧句柄却不会自己报错"：
+      - framebuffer 的 fd 在 HDMI 重插后依然有效，只是 var screeninfo 变了；
+      - mido 的输入端口在 USB 拔出后 iter_pending() 既不抛异常也不来消息。
+    """
+
+    def test_fb_geometry_change_detected(self):
+        from renderer import _fb_geometry_changed
+
+        base = (1360, 768, 16, 1360)
+        self.assertFalse(_fb_geometry_changed(base, base), "几何没变不能白重建")
+        self.assertTrue(_fb_geometry_changed(base, (1920, 1080, 16, 1920)), "分辨率变了要重建")
+        self.assertTrue(_fb_geometry_changed(base, (1360, 768, 32, 1360)), "色深变了要重建")
+        self.assertTrue(_fb_geometry_changed(base, (1360, 768, 16, 1408)), "stride 变了要重建")
+
+    # --- USB-MIDI 热插拔 ------------------------------------------------
+    def _bridge(self, names, keyword="USB MIDI", raises=False):
+        bridge = midi_in.MidiBridge(
+            {"midi_in": {"enabled": True, "device_name_keyword": keyword,
+                         "port_check_s": 0}},
+            lambda k, a: None)
+        bridge._port = FakePort("opened")
+        bridge._port_name = "USB MIDI Interface:USB MIDI Interface MIDI 1 28:0"
+        bridge._last_check = 0.0
+        bridge.ready = True
+
+        def _names():
+            if raises:
+                raise RuntimeError("alsa seq 掉了")
+            return list(names)
+
+        fake = SimpleNamespace(get_input_names=_names)
+        original = midi_in.mido
+        midi_in.mido = fake
+        self.addCleanup(setattr, midi_in, "mido", original)
+        return bridge
+
+    def test_port_dead_when_device_gone(self):
+        """拔线后端口必须关掉，否则会一直抱着一根死端口（现场必须重启服务）。"""
+        bridge = self._bridge([])
+        self.assertFalse(bridge._hotplug_check())
+        self.assertIsNone(bridge._port)
+        self.assertFalse(bridge.ready, "ready 必须跟着关，界面上的 MIDI READY 才不撒谎")
+
+    def test_port_kept_when_name_same(self):
+        """端口名没变就不许抖动：每 2s 关一次口会漏报文。"""
+        bridge = self._bridge(["USB MIDI Interface:USB MIDI Interface MIDI 1 28:0"])
+        self.assertTrue(bridge._hotplug_check())
+        self.assertIsNotNone(bridge._port)
+
+    def test_port_reopened_when_client_id_changed(self):
+        """重新插回后 ALSA 客户端号会变（28:0 → 32:0），必须按新端口重开。"""
+        bridge = self._bridge(["USB MIDI Interface:USB MIDI Interface MIDI 1 32:0"])
+        self.assertFalse(bridge._hotplug_check())
+        self.assertIsNone(bridge._port)
+
+    def test_enumeration_error_keeps_port(self):
+        """枚举本身失败（后端异常）不能判成拔线，否则会无谓抖动。"""
+        bridge = self._bridge([], raises=True)
+        self.assertTrue(bridge._hotplug_check())
+        self.assertIsNotNone(bridge._port)
+
+    def test_no_keyword_keeps_port(self):
+        """没配关键字时无法按名字判定，只能退回异常路径。"""
+        bridge = self._bridge([], keyword="")
+        self.assertTrue(bridge._hotplug_check())
+        self.assertIsNotNone(bridge._port)
 
 
 if __name__ == "__main__":

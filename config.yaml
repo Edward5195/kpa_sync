@@ -265,6 +265,8 @@ midi_in:
   passthrough_others: true         # 其余 CC（踏板等）原样透传（仅改写通道）
   fx_debounce_ms: 300              # 同一效果块的重复报文去抖（正常踩踏间隔 >0.5s，不会误伤）
   rescan_interval_s: 5.0           # USB-MIDI 未就绪时的重扫周期
+  port_check_s: 2.0                # 已连接端口的存活复查周期：拔线不会抛异常，
+                                   # 只能重枚举才能发现（否则要重启服务）
 
 display:
   width: 1024
@@ -299,6 +301,9 @@ display:
   # dummy 用于无屏幕的本机自测。
   driver: "auto"
   redraw_hz: 20                    # 兜底心跳重绘；状态变化会立即重绘。20Hz 保证 tuner 动画流畅
+  # framebuffer 几何复查周期：HDMI 热插拔 / KMS 模式切换后尺寸会变，进程不会
+  # 自己发现（fd 仍有效），必须定期重读 var screeninfo 才能按新分辨率重建。
+  fb_recheck_s: 1.0
   # 临时诊断：true 时每 5 秒在日志打印实际重绘 fps 与单帧耗时，调完改回 false。
   log_fps: false
 

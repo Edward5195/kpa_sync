@@ -37,6 +37,16 @@ def _dim(color: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
     return tuple(max(0, min(255, int(c * factor))) for c in color)
 
 
+def _fb_geometry_changed(old: tuple, new: tuple) -> bool:
+    """framebuffer 几何是否变了（width, height, bpp, vwidth 四元组）。
+
+    HDMI 热插拔 / KMS 模式切换后，/dev/fb0 的 fd 依然有效，但 var screeninfo
+    里的尺寸会变。若继续用旧尺寸绘制并整块 memcpy，画面只会刷出左上角一块，
+    右侧和底部被裁掉 —— 现场表现就是"重新插拔 HDMI 后分辨率不对"。
+    """
+    return tuple(old) != tuple(new)
+
+
 class _CachedFont:
     """按 (文本, 颜色) 缓存字形栅格化结果。
 
@@ -120,6 +130,19 @@ class _Framebuffer:
                     path, self.width, self.height, self.bpp, self.stride,
                     self.red_mask, self.green_mask, self.blue_mask, self.alpha_mask)
 
+    def geometry(self) -> tuple[int, int, int, int]:
+        """重新读一次 var screeninfo：(width, height, bpp, vwidth)。
+
+        热插拔 HDMI 后 KMS 会换模式，这个 fd 不会失效，所以必须主动重读才
+        能发现尺寸变了；读不到（设备正在掉线）就抛异常，由调用方决定是否重建。
+        """
+        import fcntl
+
+        info = bytearray(struct.calcsize(self._FMT))
+        fcntl.ioctl(self.fd, self.FBIOGET_VSCREENINFO, info)
+        v = struct.unpack(self._FMT, bytes(info))
+        return int(v[0]), int(v[1]), int(v[6]), int(v[2])
+
     def present(self, surface) -> None:
         """把离屏 Surface 的像素写入 framebuffer。
 
@@ -172,6 +195,13 @@ class ScreenRenderer:
         self._size = (1024, 600)
         self._fb = None
         self._mode = None
+        # 显示热插拔监视：HDMI 重插后 /dev/fb0 的 fd 不失效但几何会变，
+        # 必须定期重读 var screeninfo，否则只在左上角刷出一块（见 4.17）。
+        self._fb_path = ""
+        self._fb_geo: tuple[int, int, int, int] | None = None
+        self._fb_check_s = max(0.2, float(self.cfg.get("fb_recheck_s", 1.0) or 1.0))
+        self._fb_checked_at = 0.0
+        self._fb_err = ""
         self._log_fps = bool(self.cfg.get("log_fps", False))
         self._frame_times: list[float] = []
         self._draw_times: list[float] = []
@@ -194,6 +224,9 @@ class ScreenRenderer:
                 try:
                     self._fb = _Framebuffer(fb_path)
                     self._size = (self._fb.width, self._fb.height)
+                    self._fb_path = fb_path
+                    self._fb_geo = (self._fb.width, self._fb.height,
+                                    self._fb.bpp, self._fb.vwidth)
                     # 用与 fb 完全相同的像素格式创建离屏 Surface：pygame 直接
                     # 按 fb 通道绘制，present() 只需整块 memcpy。
                     self.screen = pygame.Surface(
@@ -353,7 +386,77 @@ class ScreenRenderer:
         return bool(s.get("tap_beat"))
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    def _maintain_display(self) -> None:
+        """定期检查 framebuffer 几何，热插拔 / 模式切换后重建离屏缓冲。
+
+        只对 fbdev 生效。检查间隔 `display.fb_recheck_s`（默认 1s），一次
+        ioctl 的开销可以忽略；检测到尺寸、色深或 stride 变化就整块重建。
+        """
+        if self._mode != "fbdev":
+            return
+        now = time.monotonic()
+        if (now - self._fb_checked_at) < self._fb_check_s:
+            return
+        self._fb_checked_at = now
+        if self._fb is None:
+            # 上次重建失败（热插拔瞬间 /dev/fb0 短暂不可用），继续重试
+            self._reopen_fb()
+            return
+        try:
+            geo = self._fb.geometry()
+        except Exception as exc:
+            self._note_fb_error(f"读取 framebuffer 几何失败（可能正在热插拔）: {exc}")
+            self._reopen_fb()
+            return
+        if not _fb_geometry_changed(self._fb_geo or geo, geo):
+            self._fb_err = ""
+            return
+        log.warning("显示几何变化 %s → %s（HDMI 热插拔或模式切换），重建绘制缓冲",
+                    self._fb_geo, geo)
+        self._reopen_fb()
+
+    def _reopen_fb(self) -> None:
+        """按当前 /dev/fb0 几何重建 mmap + 离屏 Surface，失败则保留旧对象。
+
+        先开新的、成功后再关旧的：热插拔瞬间新 fd 可能开不出来，若先关旧的就
+        会连最后一帧都丢掉，屏幕一直黑到下次重启。
+        """
+        path = self._fb_path or str(self.cfg.get("fbdev_path", "") or "/dev/fb0")
+        try:
+            fb = _Framebuffer(path)
+        except Exception as exc:
+            self._note_fb_error(f"重建 framebuffer 失败（下次重试）: {exc}")
+            return
+        old = self._fb
+        self._fb = fb
+        self._fb_path = path
+        self._fb_geo = (fb.width, fb.height, fb.bpp, fb.vwidth)
+        self._size = (fb.width, fb.height)
+        try:
+            self.screen = pygame.Surface(self._size, depth=fb.bpp, masks=fb.masks)
+        except Exception as exc:
+            self._note_fb_error(f"按新几何重建 Surface 失败: {exc}")
+            return
+        # 字号是按高度算的（scale = h/600），模式变了必须让字体缓存失效
+        self._fonts.clear()
+        self._fb_err = ""
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        log.warning("显示已按新几何重建：%dx%d %dbpp（热插拔自愈，无需重启服务）",
+                    fb.width, fb.height, fb.bpp)
+
+    def _note_fb_error(self, text: str) -> None:
+        """同一错误只报一次：HDMI 拔着不插时不要让日志被刷满。"""
+        if text != self._fb_err:
+            self._fb_err = text
+            log.warning("%s", text)
+
     def draw(self, s: dict) -> None:
+        self._maintain_display()
         if self.screen is None:
             return
         t0 = time.perf_counter() if self._log_fps else 0.0
