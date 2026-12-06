@@ -867,6 +867,16 @@ class KpaClient:
                     await model.tap_tempo()
                 elif kind == "tuner":
                     await model.tuner_mode(bool(arg))
+                elif kind == "raw_seq":
+                    # 软件代发的多消息序列（目前只有 Looper Undo 的 NRPN 四连发）。
+                    # 必须按序一次发完：NRPN 靠"先选 page、再选参数、最后给值"生效，
+                    # 中间插入别的 CC 会把这组参数选错。
+                    seq = [bytes(b) for b in arg]
+                    if bool(self.cfg.get("stomp_trace", True)):
+                        log.warning("Looper 宏：代发 %d 条 CC（NRPN）%s",
+                                    len(seq), " / ".join(b.hex(" ") for b in seq))
+                    for b in seq:
+                        await model.send_raw(b)
                 elif kind == "raw":
                     # 透传意味着"桥接不认识这个 CC"，也就不会有本地回显，
                     # 屏幕只能等设备推送。踩下后出现这行 = 命令有效但屏幕不会跟。

@@ -2221,10 +2221,48 @@ class HotplugTests(unittest.TestCase):
         self.assertEqual(len(bridge._ports), 1)
 
     # --- 效果块 CC 映射可配 ----------------------------------------------
-    def test_fx_default_covers_x_and_mod(self):
-        """X / MOD 必须默认有映射：缺的那两个槽只能透传，屏幕就收不到回显。"""
-        self.assertEqual(midi_in.FX_SLOTS[21], "X")
-        self.assertEqual(midi_in.FX_SLOTS[22], "MOD")
+    def test_fx_default_matches_kemper_official(self):
+        """默认表必须等于 KPA 官方编号：22=X、24=MOD（21 官方未定义）。
+
+        2026-12-06 对照官方 MIDI Parameter Documentation 修正过一次：
+        v1.7.0 里填的是 21=X / 22=MOD，照那张表编程会把 X 键点成 MOD。
+        """
+        self.assertEqual(midi_in.FX_SLOTS[22], "X")
+        self.assertEqual(midi_in.FX_SLOTS[24], "MOD")
+        self.assertNotIn(21, midi_in.FX_SLOTS)
+        self.assertEqual(midi_in.FX_SLOTS[27], "DLY")     # 带 spillover
+        self.assertEqual(midi_in.FX_SLOTS[29], "REV")
+
+    def test_looper_undo_macro_sends_nrpn_sequence(self):
+        """Looper Undo 只有 NRPN 入口：踩下代发 99/98/06/38 四条，顺序不能换。"""
+        import mido
+        press = midi_in.decode(
+            mido.Message("control_change", channel=9, control=80, value=127),
+            channel=10, kpa_channel=1)
+        self.assertEqual(len(press), 1)
+        kind, seq = press[0]
+        self.assertEqual(kind, "raw_seq")
+        self.assertEqual([b.hex(" ") for b in seq],
+                         ["b0 63 7d", "b0 62 5d", "b0 06 00", "b0 26 01"])
+        release = midi_in.decode(
+            mido.Message("control_change", channel=9, control=80, value=0),
+            channel=10, kpa_channel=1)
+        self.assertEqual(release, [("raw_seq", [bytes.fromhex("b0 26 00")])])
+
+    def test_looper_undo_respects_kpa_channel(self):
+        """代发的 NRPN 必须落在 KPA 认的通道（默认 1），否则设备静默丢弃。"""
+        import mido
+        actions = midi_in.decode(
+            mido.Message("control_change", channel=9, control=80, value=127),
+            channel=10, kpa_channel=1)
+        for raw in actions[0][1]:
+            self.assertEqual(raw[0] & 0xF0, 0xB0)
+            self.assertEqual(raw[0] & 0x0F, 0, "通道位应为 1（0-based 0）")
+        no_rewrite = midi_in.decode(
+            mido.Message("control_change", channel=9, control=80, value=127),
+            channel=10, kpa_channel=0)
+        self.assertEqual(no_rewrite[0][1][0][0] & 0x0F, 0,
+                         "kpa_channel=0 时退回默认通道 1，不能是 ch10")
 
     def test_fx_map_overridden_by_config(self):
         """踏板可编程：把 8 个块排成连续 CC60~67，改配置就生效，不动代码。"""

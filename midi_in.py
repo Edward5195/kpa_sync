@@ -43,8 +43,17 @@ G-System 实测输出（ch10，现场抓包）：
     2) device_name_keyword 支持多个（逗号分隔或 YAML 列表）；留空 = 接收全部
        输入端口——专用机器上两块板名字不同也不用逐个填。
     3) channel 支持列表 / 逗号串，两块板可以各用一个通道。
-    4) FX_SLOTS 搬进 config（midi_in.fx_map），并补上 X=21 / MOD=22：原来这两
-       个槽没有映射，只能靠透传，屏幕也就永远收不到它们的回显。
+    4) FX_SLOTS 搬进 config（midi_in.fx_map），并补上 X / MOD：原来这两个槽没有
+       映射，只能靠透传，屏幕也就永远收不到它们的回显。
+
+2026-12-06 晚修正（对照 KEMPER 官方 MIDI Parameter Documentation 第 1 版）：
+    效果块 CC 一律改成 **KPA 原生编号**，踏板按这套配，即便 Pi 掉线、踏板直插
+    KPA 也照样能用：
+        17 A   18 B   19 C   20 D   22 X   24 MOD   27 DLY(带 spillover)   29 REV
+    v1.7.0 里 X=21 / MOD=22 是凭印象填的，与官方冲突（21 官方未定义，22 是 X、
+    24 是 MOD），已改。26/28 是"无 spillover"版本，不用。
+    另新增 CC80 = Looper Undo/Redo 宏：KPA 的 Undo 只有 NRPN 入口（CC99=125,
+    CC98=93, CC06=0, CC38=1），单 CC 踏板一键发不出来，由 Pi 代发这一组。
 """
 from __future__ import annotations
 
@@ -82,11 +91,19 @@ FX_SLOTS = {
     18: "B",    # module B
     19: "C",    # module C
     20: "D",    # module D
-    21: "X",    # module X
-    22: "MOD",  # module MOD
-    27: "DLY",  # delay
-    29: "REV",  # reverb
+    22: "X",    # module X（官方：22 = X，24 = MOD；21 未定义）
+    24: "MOD",  # module MOD
+    27: "DLY",  # delay（带 spillover；26 是不带 spillover 的版本，不用）
+    29: "REV",  # reverb（带 spillover；28 是不带 spillover 的版本，不用）
 }
+
+# Looper 只有 Start(CC81) / Stop(CC82) 能用单 CC 控制；Undo/Erase/Reverse/半速
+# 全部是 NRPN（CC99=125 选 page 125，CC98=参数号，CC06=0，CC38=值）。单 CC 踏板
+# 一键发不出四连发，所以给一个"宏 CC"：踩下 → Pi 代发 NRPN，松开 → CC38=0。
+# 80 在官方文档里未定义，专用于本宏；脱机（踏板直插 KPA）时这一键无效。
+CC_LOOPER_UNDO = 80         # Looper Undo / Redo（NRPN 参数号 93）
+NRPN_PAGE = 125             # 官方：Looper 相关参数在 page 125 ($7D)
+NRPN_LOOPER_UNDO = 93
 
 # KPA 参数流接受的 MIDI 通道（1-based）。libkp 的 CC_CHANNEL 是 0，即通道 1；
 # 它自己的 CC47/CC50~54 走这条通道切换 slot 有效，证明设备认的是通道 1。
@@ -197,6 +214,33 @@ def retarget_channel(raw: bytes, kpa_channel: int = KPA_CHANNEL_DEFAULT) -> byte
     return bytes([new_status]) + bytes(raw[1:])
 
 
+def _cc_bytes(cc: int, value: int, kpa_channel: int = KPA_CHANNEL_DEFAULT) -> bytes:
+    """按 KPA 认的通道拼一条 CC（用于软件代发的 NRPN 宏）。"""
+    try:
+        ch = int(kpa_channel)
+    except (TypeError, ValueError):
+        ch = KPA_CHANNEL_DEFAULT
+    low = (max(1, min(16, ch or KPA_CHANNEL_DEFAULT)) - 1) & 0x0F
+    return bytes([0xB0 | low, int(cc) & 0x7F, int(value) & 0x7F])
+
+
+def looper_undo_actions(kpa_channel: int = KPA_CHANNEL_DEFAULT,
+                        press: bool = True) -> list[tuple[str, list[bytes]]]:
+    """Looper Undo/Redo 的 NRPN 四连发（官方 page 125，参数号 93）。
+
+    四连发必须在按下时一次性发完（顺序不能换：先选 page，再选参数，再给值）；
+    松开只发 CC38=0，让 KPA 把它当作"按钮抬起"，与 Remote 上的行为一致。
+    """
+    if not press:
+        return [("raw_seq", [_cc_bytes(38, 0, kpa_channel)])]
+    return [("raw_seq", [
+        _cc_bytes(99, NRPN_PAGE, kpa_channel),
+        _cc_bytes(98, NRPN_LOOPER_UNDO, kpa_channel),
+        _cc_bytes(6, 0, kpa_channel),
+        _cc_bytes(38, 1, kpa_channel),
+    ])]
+
+
 def decode(msg, channel=None, updown_mode: str = "bank",
            passthrough_others: bool = True,
            kpa_channel: int = KPA_CHANNEL_DEFAULT,
@@ -252,13 +296,15 @@ def decode(msg, channel=None, updown_mode: str = "bank",
         return [("tap", None)] if value >= PRESS_THRESHOLD else []
     if cc == CC_TUNER:
         return [("tuner", value >= PRESS_THRESHOLD)]
+    if cc == CC_LOOPER_UNDO:
+        # 宏：踩下发 NRPN 四连发，松开只发 CC38=0（KPA 按"按钮抬起"处理）。
+        return looper_undo_actions(kpa_channel, press=value >= PRESS_THRESHOLD)
 
     if 21 <= cc <= 29 and value >= PRESS_THRESHOLD:
-        # X / MOD 没有映射（FX_SLOTS 只覆盖 A~D / DLY / REV），会走下面的原样透传：
-        # KPA 可能照样切换效果，但桥接不知道是哪个槽，也就无法回显到屏幕。
-        # KPA 的效果块 CC 都落在 21~29 这段，踩下时打一行，现场一次即可定位真实编号。
+        # KPA 的效果块 CC 都落在 21~29 这段（22=X / 24=MOD 已进表）。踩下时打一行，
+        # 现场一次即可定位踏板实际发的编号，不必改代码再试。
         log.warning("未映射的效果块候选：CC%d = %d（通道 %s）→ 原样透传；"
-                    "若这是 X 或 MOD，请把 %d 补进 FX_SLOTS", cc, value, msg_channel, cc)
+                    "若这是某个效果块，请把 %d 补进 midi_in.fx_map", cc, value, msg_channel, cc)
 
     if passthrough_others:
         try:

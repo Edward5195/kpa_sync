@@ -259,14 +259,14 @@ midi_in:
                                    # 留空 = 接收全部输入端口（专用机器最省事）
   channel: 10                      # 接收通道；0 = 不过滤，也可写 [10, 11] 或 "10,11"
   fx_map:                          # 效果块 CC → 槽位名（踏板可编程，换踏板只改这里）
-    17: A                          # 默认值是 G-System 的编号，另补了 X / MOD
-    18: B
+    17: A                          # 默认值 = KPA 官方编号（见 MIDI Parameter Documentation）
+    18: B                          # 按官方编号配，Pi 掉线、踏板直插 KPA 也能用
     19: C
     20: D
-    21: X
-    22: MOD
-    27: DLY
-    29: REV
+    22: X                          # 22 = X，24 = MOD（21 官方未定义，勿用）
+    24: MOD
+    27: DLY                        # 27 = 带 spillover；26 是不带 spillover 的版本
+    29: REV                        # 29 = 带 spillover；28 是不带 spillover 的版本
   kpa_channel: 1                   # 透传给 KPA 时改写的目标通道（1-based）
                                    # 必要性：libkp 自己的 CC47/CC50~54 都发在通道 1，
                                    # 且切 slot 有效；照抄 G-System 的 ch10 原始字节会被设备丢弃。
