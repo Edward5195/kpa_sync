@@ -346,11 +346,36 @@ class ScreenRenderer:
         rect.top = int(y)
         self.screen.blit(surf, rect)
 
+    def _drop_fb(self) -> None:
+        """丢弃当前 framebuffer 句柄，下一帧由 `_maintain_display` 重新打开。
+
+        模式切换时内核会重建 framebuffer，旧 mmap 可能已失效：继续往里面写要么
+        报 `ValueError`/`OSError`，要么（更糟）写进一块已经不对应的显存，画面
+        就停在"半幅旧帧"上。主动丢掉它，让它按当前几何重开一次最省事。
+        """
+        fb = self._fb
+        self._fb = None
+        self._fb_geo = None
+        self._fb_checked_at = 0.0
+        if fb is not None:
+            try:
+                fb.mem.close()
+            except Exception:
+                pass
+            try:
+                os.close(fb.fd)
+            except Exception:
+                pass
+
     def _flip(self) -> None:
         if self.screen is None:
             return
         if self._mode == "fbdev" and self._fb is not None:
-            self._fb.present(self.screen)
+            try:
+                self._fb.present(self.screen)
+            except Exception as exc:
+                self._note_fb_error(f"写入 framebuffer 失败，丢弃旧缓冲待重建: {exc}")
+                self._drop_fb()
         else:
             try:
                 pygame.display.flip()
