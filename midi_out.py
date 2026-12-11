@@ -62,6 +62,16 @@ class MidiSender:
         self._next_scan = 0.0
         self._reopened = False
 
+        # Looper 灯（SW13 = CC81 / SW14 = CC82）：KPA 不提供状态回读，状态由
+        # looper_state.LooperState 推演后送到这里。这两颗灯**不进 _last**，
+        # 因为 _resend_all 会在每次踏板报文后重发 _last 里的全部 CC —— 若踏板
+        # 万一 thru，重发 81/82 就等于替人踩 Looper。灯用独立通道单独发。
+        self.looper_led = bool(self.cfg.get("looper_led", True))
+        self.looper_blink_ms = max(80, int(self.cfg.get("looper_blink_ms", 450) or 450))
+        self._looper_state = ""
+        self._looper_phase = -1
+        self._looper_ports = 0
+
         # 重发确认（三重保险，全部绕过去重缓存）：
         # 现场 2026-12-07：踏板固件在"按键抬起"时会把刚点亮的灯清掉，而 Pi 的 CC 往往
         # 早于抬起到达 -> 灯亮一下又被清掉 -> 表现为"有时亮、有时不亮"。
@@ -174,6 +184,7 @@ class MidiSender:
                 self._reassert = {}
             for cc, value in pending.items():
                 self._send_cc_force(cc, value)
+        self._drive_looper()
 
     def note_pedal_input(self) -> None:
         """主循环调用：收到踏板报文（按下或松开）后安排全量重发。
@@ -188,6 +199,71 @@ class MidiSender:
         now = time.monotonic()
         delay = self.reassert_input_delay_ms / 1000.0
         self._full_queue = [now + delay, now + delay + 0.35]
+
+    # ------------------------------------------------------------------
+    # Looper 灯（SW13 / SW14）
+    # ------------------------------------------------------------------
+    def set_looper(self, state: str) -> None:
+        """更新 Looper 状态（`looper_state.LooperState` 推演的结果）。
+
+        桥接线程会调它，所以只做纯赋值，不在这里发 MIDI —— 真正下发在 `tick()`
+        里由主循环完成，避免两个线程同时写同一路端口。
+        """
+        state = str(state or "").lower()
+        if state != self._looper_state:
+            self._looper_state = state
+            self._looper_phase = -1
+
+    def _send_cc_plain(self, cc: int, value: int) -> None:
+        """发一条灯控 CC，**不写 `_last`、不进重发队列**（理由见 __init__）。"""
+        for name in list(self._ports):
+            port = self._ports.get(name)
+            if port is None:
+                continue
+            try:
+                port.send(mido.Message("control_change", channel=self.channel,
+                                       control=cc, value=value))
+            except Exception as exc:
+                log.error("Looper 灯 CC%d 发送失败（%s），关闭该路等待重扫: %s", cc, name, exc)
+                self._close_named(name)
+                break
+
+    def _drive_looper(self) -> None:
+        """按状态驱动 SW13 / SW14；闪烁只靠相位变化触发，与主循环频率无关。
+
+        灯语义（现场约定 2026-12-12）：
+
+            录音 / 叠录 -> SW13 闪，SW14 灭
+            播放       -> SW13 常亮，SW14 灭
+            停止       -> SW13 灭，SW14 常亮
+            空         -> 两颗全灭
+        """
+        if not self.looper_led or not self._looper_state or not self._ports:
+            return
+        state = self._looper_state
+        if state in ("recording", "dubbing"):
+            phase = int(time.monotonic() * 1000.0 / self.looper_blink_ms) & 1
+        else:
+            phase = 0
+        ports_changed = len(self._ports) != self._looper_ports
+        if phase == self._looper_phase and not ports_changed:
+            return
+        self._looper_phase = phase
+        self._looper_ports = len(self._ports)
+        if state in ("recording", "dubbing"):
+            on13, on14 = phase == 1, False
+        elif state == "playing":
+            on13, on14 = True, False
+        elif state == "stopped":
+            on13, on14 = False, True
+        else:                  # empty / 未知状态 -> 全灭：宁可没信息，也不留假信息
+            on13, on14 = False, False
+        self._send_cc_plain(81, 127 if on13 else 0)
+        self._send_cc_plain(82, 127 if on14 else 0)
+        if self._log_led:
+            log.warning("Looper 灯：%s -> SW13=%s SW14=%s（%d 路）",
+                        state, "亮" if on13 else "灭", "亮" if on14 else "灭",
+                        len(self._ports))
 
     def _resend_all(self) -> None:
         """把每一路当前认为的灯状态原样再发一遍（绕过去重缓存）。"""
@@ -395,6 +471,9 @@ class NullSender:
         pass
 
     def note_pedal_input(self) -> None:
+        pass
+
+    def set_looper(self, state: str) -> None:
         pass
 
     def close(self) -> None:

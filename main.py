@@ -11,6 +11,7 @@ import yaml
 from logging.handlers import RotatingFileHandler
 
 from kpa_client import KpaClient
+from looper_state import LooperState
 from midi_in import MidiBridge
 from midi_out import MidiSender, NullSender, flatten_cc_mapping
 from renderer import ScreenRenderer
@@ -278,7 +279,20 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("MIDI 输出已关闭（midi.enabled=false），不再向 G-System 回发 CC")
     screen = ScreenRenderer(cfg)
     kpa = KpaClient(cfg, state, state.apply)
-    bridge = MidiBridge(cfg, kpa.submit)
+    # Looper 没有状态回读（见 looper_state 模块头），灯只能靠 Pi 自己推演。
+    looper = LooperState(triple_window_s=float(
+        (cfg.get("midi_in") or {}).get("looper_triple_window_s", 1.0) or 1.0))
+
+    def _route(kind: str, arg=None) -> bool:
+        """桥接线程的动作入口：looper 事件在本地消化，其余照旧交给 KPA。"""
+        if kind == "looper":
+            new_state = looper.on_event(str(arg))
+            midi.set_looper(new_state)     # 只赋值，真正发灯在主循环 tick 里
+            log.info("Looper 状态：%s（%s）", new_state, arg)
+            return True
+        return kpa.submit(kind, arg)
+
+    bridge = MidiBridge(cfg, _route)
 
     running = {"v": True}
 

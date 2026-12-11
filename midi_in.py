@@ -80,6 +80,8 @@ CC_SLOT_FIRST = 50          # 50~54 -> slot 1~5
 CC_SLOT_LAST = 54
 CC_TAP = 30
 CC_TUNER = 31
+CC_LOOPER_START = 81        # Looper Start（Rec/Play/Dub），灯在 SW13
+CC_LOOPER_STOP = 82         # Looper Stop（连按三次 = Erase），灯在 SW14
 PRESS_THRESHOLD = 64        # 踩下=127、松开=0；只在 >=64 时触发，避免一次踩踏切两次
 
 # 效果块 / Delay / Reverb：走 libkp 状态写（set_effect_enabled），按 CC 值下发。
@@ -322,6 +324,19 @@ def decode(msg, channel=None, updown_mode: str = "bank",
         return looper_macro_actions(looper_param, kpa_channel,
                                     press=value >= PRESS_THRESHOLD)
 
+    if cc in (CC_LOOPER_START, CC_LOOPER_STOP):
+        # 81/82 既要**原样透传**（KPA 靠它动作），又要**通知状态机**（灯靠它推）。
+        # 两个动作一起返回：先 raw 让设备动作，再 looper 事件让主循环算状态。
+        # 透传关掉时（passthrough_others=false）仍然上报事件，方便只做灯的场合。
+        out: list[tuple[str, object]] = []
+        if passthrough_others:
+            try:
+                out.append(("raw", retarget_channel(bytes(msg.bin()), kpa_channel)))
+            except Exception:
+                pass
+        if value >= PRESS_THRESHOLD:
+            out.append(("looper", "start" if cc == CC_LOOPER_START else "stop"))
+        return out
     if 21 <= cc <= 29 and value >= PRESS_THRESHOLD:
         # KPA 的效果块 CC 都落在 21~29 这段（22=X / 24=MOD 已进表）。踩下时打一行，
         # 现场一次即可定位踏板实际发的编号，不必改代码再试。

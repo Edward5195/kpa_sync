@@ -283,6 +283,234 @@ async def compare_tap_hold(model, timeout: float) -> None:
     out("  * 只响第一层、叠录不响 -> 典型 DSP 资源不足，换轻 Rig 再试")
 
 
+async def _state_matrix_auto_deprecated(model, timeout: float, hold: float) -> None:
+    """【已弃用，别再用】四态时间线（自动连发版）。
+
+    2026-12-12 凌晨：这个版本连续发 CC81/CC82 把 KPA 的 Looper 状态机打崩过一次，
+    只能断电恢复。保留代码只为记录，入口已切到 `state_matrix_manual`。
+
+    上一版是"每个状态读一次 0x7d/88"，结论已经拿到：**四态读数全是 0**。
+    88 是按钮型瞬时参数，`$41` 给它 0 并不代表它没在录。
+
+    但同一次运行抓到 56 条 Looper 页（125）的主动推送，里面除了 `88=1/88=0`
+    这种按钮事件，还有 **64~83、117~124 一批 libkp 没起名字的参数** ——
+    真正的状态最可能躲在这批里（长度、位置、层数之类）。
+
+    所以这一版改成：**一次都不读、只记、每条打时间戳、按阶段归并**。
+    读参数本身会产生 `$01` 应答混进事件流当噪声，读不读都是 0，不如不读。
+    """
+    t0 = time.monotonic()
+    events: list[tuple[float, int, int, int]] = []
+    marks: list[tuple[float, str]] = []
+
+    def _on_event(event) -> None:
+        page = getattr(event, "page", None)
+        number = getattr(event, "number", None)
+        value = getattr(event, "value", None)
+        if page is not None and number is not None:
+            events.append((time.monotonic() - t0, int(page), int(number),
+                           int(value if value is not None else -1)))
+
+    model.add_event_listener(_on_event)
+
+    async def tap(control: int, hold_s: float) -> None:
+        await model.send_raw(cc(control, 127))
+        await asyncio.sleep(hold_s)
+        await model.send_raw(cc(control, 0))
+
+    async def mark(label: str, settle: float) -> None:
+        await asyncio.sleep(settle)
+        marks.append((time.monotonic() - t0, label))
+
+    out("清空 loop（CC82 连踩三次）…")
+    for _ in range(3):
+        await tap(CC_LOOPER_STOP, 0.05)
+        await asyncio.sleep(0.25)
+    await mark("空闲", 1.2)
+
+    out(f"第 1 脚 CC81（按 {hold * 1000:.0f}ms）→ 开始录音，停 2.5 秒观察")
+    await tap(CC_LOOPER_START, hold)
+    await mark("录音", 2.5)
+
+    out("第 2 脚 CC81 → 设终点并播放，停 3 秒观察")
+    await tap(CC_LOOPER_START, hold)
+    await mark("播放", 3.0)
+
+    out("CC82 → 停止，停 1.5 秒观察")
+    await tap(CC_LOOPER_STOP, 0.05)
+    await mark("停止", 1.5)
+
+    looper = [e for e in events if e[1] == LOOPER_PAGE]
+    out("")
+    out("=" * 74)
+    out(f"Looper 页（125）推送共 {len(looper)} 条，按时间排列（+秒 = 从开始算）：")
+    merged: list[tuple[str, float, object]] = (
+        [("mark", t, label) for t, label in marks] + [("ev", e[0], e) for e in looper])
+    merged.sort(key=lambda item: item[1])
+    for kind, t, payload in merged:
+        if kind == "mark":
+            out("")
+            out(f"  ---- +{t:6.2f}s ===== {payload} =====")
+        else:
+            _, _, number, value = payload  # type: ignore[misc]
+            out(f"   +{t:6.2f}s   number={number:<4} value={value}")
+
+    spans: list[tuple[str, float, float]] = []
+    prev_t, prev_label = 0.0, "起手"
+    for t, label in marks:
+        spans.append((prev_label, prev_t, t))
+        prev_t, prev_label = t, label
+    spans.append((prev_label, prev_t, float("inf")))
+
+    table: dict[int, dict[str, list[int]]] = {}
+    for t, page, number, value in looper:
+        for label, start, end in spans:
+            if start <= t < end:
+                table.setdefault(number, {}).setdefault(label, []).append(value)
+                break
+
+    out("")
+    out("=" * 74)
+    out("各阶段出现过的参数（同一阶段多个值用 / 分隔，- 表示该阶段没推）：")
+    out("  number  " + "  ".join(f"{label:>10}" for label, _, _ in spans))
+    for number in sorted(table):
+        cells = []
+        for label, _, _ in spans:
+            vals = table[number].get(label)
+            cells.append("/".join(str(v) for v in sorted(set(vals))) if vals else "-")
+        out(f"  {number:>6}  " + "  ".join(f"{c:>10}" for c in cells))
+
+    out("")
+    out("判读：")
+    out("  * 某 number 在「录音 / 播放 / 停止」之间给出不同的稳定值 → 这就是状态参数，可轮询或跟推送")
+    out("  * 64~83、117~124 这批 libkp 没命名的，最可能是 loop 长度/位置/层数，重点看它们")
+    out("  * 88 只出现 1 紧跟 0 → 那是按钮事件，不是状态，别拿它当证据")
+    out("  * 若某参数在三个阶段值不同、但每阶段都在变（如位置在走） → 它可能是播放进度，也能反推在播")
+
+
+async def wait_enter(prompt: str) -> None:
+    """在线程里等回车，**不阻塞 asyncio 事件循环**。
+
+    直接调 input() 会把整个循环卡住，libkp 的 ingest 任务也停摆，
+    期间设备推的每一条都收不到 —— 那样手动测试就白做了。
+    """
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, input, prompt)
+
+
+async def state_matrix_manual(model, hold: float) -> None:
+    """手动照步：Pi 全程只监听、**一个字节都不发**，由人踩真踏板，节奏自己掌握。
+
+    为什么从自动改成手动（2026-12-12 凌晨）：
+
+    - **安全**。自动版连续发 CC81/CC82（探灯时还闪了十几对），把 KPA 的 Looper
+      状态机打崩过一次，只能断电恢复。手动模式下 Pi 物理上不可能触发任何动作。
+    - **看得清**。自动版每脚只隔几十毫秒，人来不及看屏幕确认进没进状态，
+      状态一旦错位，整条时间线就废了。
+    - **信号真**。手踩走完整链路（踏板 → USB → Pi → KPA），自动发是 TCP 直灌，
+      两者在状态推送上未必完全一样。
+
+    用法：每段之间等回车，想停多久停多久；Pi 只记录这一段里 KPA 主动推了什么。
+    """
+    out("等 6 秒，让连接时的全量同步推完 —— 否则初始快照会混进第一段…")
+    await asyncio.sleep(6.0)
+
+    t0 = time.monotonic()
+    events: list[tuple[float, int, int, int]] = []
+    marks: list[tuple[float, str]] = []
+
+    def _on_event(event) -> None:
+        page = getattr(event, "page", None)
+        number = getattr(event, "number", None)
+        value = getattr(event, "value", None)
+        if page is not None and number is not None:
+            events.append((time.monotonic() - t0, int(page), int(number),
+                           int(value if value is not None else -1)))
+
+    model.add_event_listener(_on_event)
+
+    async def phase(label: str, hint: str) -> None:
+        await wait_enter(f"\n[{label}] 准备好后按回车，开始记录这一段 …")
+        marks.append((time.monotonic() - t0, label))
+        out(f"  -> 现在：{hint}")
+        await wait_enter("  这一步做完后按回车结束本段 …")
+        out(f"  本段结束（+{time.monotonic() - t0:.1f}s）")
+
+    out("")
+    out("=" * 74)
+    out("手动照步：**Pi 不会发任何命令**，全部由你踩踏板完成，节奏你定。")
+    out("")
+    out("！kpa-sync 服务要**保持运行** —— 踏板信号是它转发给 KPA 的。")
+    out("  本脚本只当第二个客户端连 KPA 听状态，不碰 MIDI、不发命令。")
+    out("=" * 74)
+
+    await phase("① 清空", "踩 SW14 三次（间隔约 1 秒），把 loop 清空")
+    await phase("② 空闲", "什么都不踩，确认 KPA 处于空 loop 状态")
+    await phase("③ 录音", "踩一下 SW13（B 板第 3 键），开始录音")
+    await phase("④ 播放", "再踩一下 SW13，设终点并开始循环播放")
+    await phase("⑤ 停止", "踩一下 SW14，停止播放（loop 应仍保留）")
+
+    looper = [e for e in events if e[1] == LOOPER_PAGE]
+
+    # 先落盘再打印：万一后面打印出岔子，数据也不会跟着进程一起没掉。
+    dump_path = f"looper_states_{time.strftime('%m%d_%H%M%S')}.tsv"
+    try:
+        with open(dump_path, "w", encoding="utf-8") as fh:
+            fh.write("t\tpage\tnumber\tvalue\n")
+            for t, page, number, value in events:
+                fh.write(f"{t:.3f}\t{page}\t{number}\t{value}\n")
+            for t, label in marks:
+                fh.write(f"{t:.3f}\tMARK\t{label}\t\n")
+        out("")
+        out(f"原始事件已存盘：{dump_path}（全部 {len(events)} 条，含非 Looper 页）")
+    except Exception as exc:          # pragma: no cover - 仅现场脚本
+        out(f"!! 写 {dump_path} 失败：{exc}")
+
+    out("")
+    out("=" * 74)
+    out(f"Looper 页（125）推送共 {len(looper)} 条，按时间排列（+秒 = 从开始算）：")
+    merged: list[tuple[str, float, object]] = (
+        [("mark", t, label) for t, label in marks] + [("ev", e[0], e) for e in looper])
+    merged.sort(key=lambda item: item[1])
+    for kind, t, payload in merged:
+        if kind == "mark":
+            out("")
+            out(f"  ---- +{t:6.2f}s ===== {payload} =====")
+        else:
+            _, _, number, value = payload  # type: ignore[misc]
+            out(f"   +{t:6.2f}s   number={number:<4} value={value}")
+
+    spans: list[tuple[str, float, float]] = []
+    for i, (t, label) in enumerate(marks):
+        end = marks[i + 1][0] if i + 1 < len(marks) else float("inf")
+        spans.append((label, t, end))
+
+    table: dict[int, dict[str, list[int]]] = {}
+    for t, page, number, value in looper:
+        for label, start, end in spans:
+            if start <= t < end:
+                table.setdefault(number, {}).setdefault(label, []).append(value)
+                break
+
+    out("")
+    out("=" * 74)
+    out("各阶段出现过的参数（同一阶段多个值用 / 分隔，- 表示该阶段没推）：")
+    out("  number  " + "  ".join(f"{label:>9}" for label, _, _ in spans))
+    for number in sorted(table):
+        cells = []
+        for label, _, _ in spans:
+            vals = table[number].get(label)
+            cells.append("/".join(str(v) for v in sorted(set(vals))) if vals else "-")
+        out(f"  {number:>6}  " + "  ".join(f"{c:>9}" for c in cells))
+
+    out("")
+    out("判读：")
+    out("  * 某 number 在「录音 / 播放 / 停止」之间给出不同的稳定值 → 这就是状态参数，可以跟推送")
+    out("  * 64~83、117~124 这批 libkp 没命名的，最可能是 loop 长度/位置/层数，重点看它们")
+    out("  * 只在「播放」段持续变化、其余段不动的，多半是播放位置，也能反推“正在播”")
+    out("  * 88 只出现 1 紧跟 0 → 按钮事件，不是状态，别拿它当证据")
+
+
 async def send_raw_spec(model, spec: str, gap: float) -> None:
     """手搓字节：`--raw "b0 51 01|b0 51 00"`，`|` 分隔多条，按 gap 秒依次发。"""
     payloads: list[bytes] = []
@@ -307,6 +535,9 @@ async def main() -> int:
     ap.add_argument("--only-read", action="store_true", help="只读一次 Looper 状态，什么都不发")
     ap.add_argument("--compare", action="store_true",
                     help="只对 CC81 做对照：点按 60ms / 长按 900ms / 点按但值 1，各观察 2.5 秒（推荐先跑）")
+    ap.add_argument("--states", action="store_true",
+                    help="手动照步：Pi 只监听、不发任何命令，由你踩踏板走 清空/空闲/录音/播放/停止 "
+                         "五段，每段等回车。记录 KPA 在这五段里主动推了什么（做 Looper 灯之前跑这个）")
     ap.add_argument("--raw", default="", metavar="HEX",
                     help="直接发任意字节，多条用 | 分隔，例如 \"b0 51 01|b0 51 00\"")
     ap.add_argument("--selftest", action="store_true",
@@ -363,6 +594,10 @@ async def main() -> int:
 
         if args.compare:
             await compare_tap_hold(model, timeout)
+            return 0
+
+        if args.states:
+            await state_matrix_manual(model, args.hold)
             return 0
 
         if args.selftest:

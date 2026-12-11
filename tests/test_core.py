@@ -2429,5 +2429,131 @@ class HotplugTests(unittest.TestCase):
         self.assertEqual(midi_in.decode(on_ch11, channel=10), [])
 
 
+class LooperLedTests(unittest.TestCase):
+    """Looper 状态推演 + SW13/SW14 灯。
+
+    KPA 不提供状态回读（2026-12-12 实测：手动踩一遍，它只推 88/89 的按钮事件，
+    五个阶段里没有任何参数给出稳定状态值），所以状态由 CC81/CC82 的按下序列
+    推出来，灯只是它的显示。
+    """
+
+    def test_state_advances_on_start(self):
+        import looper_state
+        ls = looper_state.LooperState()
+        self.assertEqual(ls.state, looper_state.EMPTY)
+        self.assertEqual(ls.on_event("start"), looper_state.RECORDING)
+        self.assertEqual(ls.on_event("start"), looper_state.PLAYING)
+        self.assertEqual(ls.on_event("start"), looper_state.DUBBING)
+        self.assertEqual(ls.on_event("start"), looper_state.PLAYING)
+
+    def test_stop_then_resume(self):
+        import looper_state
+        ls = looper_state.LooperState()
+        ls.on_event("start")
+        ls.on_event("start")                       # 播放中
+        self.assertEqual(ls.on_event("stop"), looper_state.STOPPED)
+        self.assertEqual(ls.on_event("start"), looper_state.PLAYING)
+
+    def test_triple_stop_clears_within_window(self):
+        import looper_state
+        ls = looper_state.LooperState(triple_window_s=1.0)
+        ls.on_event("start", now=0.0)
+        self.assertEqual(ls.on_event("stop", now=10.0), looper_state.STOPPED)
+        self.assertEqual(ls.on_event("stop", now=10.3), looper_state.STOPPED)
+        self.assertEqual(ls.on_event("stop", now=10.6), looper_state.EMPTY)
+
+    def test_triple_stop_window_expires(self):
+        import looper_state
+        ls = looper_state.LooperState(triple_window_s=1.0)
+        ls.on_event("start", now=0.0)
+        ls.on_event("stop", now=10.0)
+        ls.on_event("stop", now=12.0)              # 距上一次 2s，已在窗口外
+        self.assertEqual(ls.on_event("stop", now=12.4), looper_state.STOPPED)
+
+    def test_start_breaks_stop_streak(self):
+        """按下 Start 说明人已经从"停止"里出来了，三连计数必须清零。"""
+        import looper_state
+        ls = looper_state.LooperState(triple_window_s=1.0)
+        ls.on_event("start", now=0.0)              # 录音
+        ls.on_event("stop", now=1.0)               # 第 1 次停
+        ls.on_event("start", now=1.2)              # 播起来 -> 清零
+        ls.on_event("stop", now=1.5)               # 第 1 次
+        self.assertEqual(ls.on_event("stop", now=1.8), looper_state.STOPPED)
+
+    def test_stop_on_empty_stays_empty(self):
+        import looper_state
+        ls = looper_state.LooperState()
+        self.assertEqual(ls.on_event("stop"), looper_state.EMPTY)
+
+    # ---- 解码 ----------------------------------------------------------
+    def test_decode_emits_raw_and_looper_event(self):
+        import mido
+        msg = mido.Message("control_change", channel=9, control=81, value=127)
+        acts = midi_in.decode(msg, channel=10)
+        self.assertIn(("looper", "start"), acts)
+        self.assertIn("raw", [k for k, _ in acts])
+
+    def test_decode_release_has_no_looper_event(self):
+        """松开对灯毫无意义 —— 只有按下算一步，否则一次踩踏会走两步。"""
+        import mido
+        msg = mido.Message("control_change", channel=9, control=82, value=0)
+        acts = midi_in.decode(msg, channel=10)
+        self.assertNotIn("looper", [k for k, _ in acts])
+
+    # ---- 灯 ------------------------------------------------------------
+    def _sender(self):
+        cfg = app_main.load_config(CONFIG_PATH)
+        keyword = str((cfg.get("midi") or {}).get("device_name_keyword") or "MIDI")
+        keyword = keyword.split(",")[0].strip() or "MIDI"
+        fake = FakeMido([f"{keyword} [test]"])
+        old = midi_out.mido
+        midi_out.mido = fake
+        self.addCleanup(setattr, midi_out, "mido", old)
+        sender = midi_out.MidiSender(cfg)
+        return sender, fake.ports[0]
+
+    def test_led_by_state(self):
+        sender, port = self._sender()
+        for state, expected in (
+            ("playing", [(81, 127), (82, 0)]),
+            ("stopped", [(81, 0), (82, 127)]),
+            ("empty", [(81, 0), (82, 0)]),
+        ):
+            port.sent.clear()
+            sender.set_looper(state)
+            sender.tick()
+            self.assertEqual([(m.control, m.value) for m in port.sent], expected)
+
+    def test_led_blinks_while_recording(self):
+        """录音与叠录都让 SW13 闪、SW14 灭；相位由 looper_blink_ms 决定。"""
+        from unittest import mock
+        sender, port = self._sender()
+        sender.set_looper("recording")
+        with mock.patch("midi_out.time.monotonic", return_value=0.0):
+            port.sent.clear()
+            sender.tick()
+            self.assertEqual([(m.control, m.value) for m in port.sent],
+                             [(81, 0), (82, 0)])           # 相位 0 -> 灭
+        with mock.patch("midi_out.time.monotonic", return_value=0.6):
+            port.sent.clear()
+            sender.tick()
+            self.assertEqual([(m.control, m.value) for m in port.sent],
+                             [(81, 127), (82, 0)])         # 相位 1 -> 亮
+
+    def test_led_can_be_disabled(self):
+        cfg = app_main.load_config(CONFIG_PATH)
+        cfg["midi"]["looper_led"] = False
+        keyword = str((cfg.get("midi") or {}).get("device_name_keyword") or "MIDI")
+        keyword = keyword.split(",")[0].strip() or "MIDI"
+        fake = FakeMido([f"{keyword} [test]"])
+        old = midi_out.mido
+        midi_out.mido = fake
+        self.addCleanup(setattr, midi_out, "mido", old)
+        sender = midi_out.MidiSender(cfg)
+        sender.set_looper("playing")
+        sender.tick()
+        self.assertEqual(fake.ports[0].sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

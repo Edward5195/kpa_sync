@@ -253,6 +253,10 @@ midi:
   reassert_on_input: true
   reassert_input_delay_ms: 120    # 让固件先处理完自己的灯，再吃我们的重发
   log_led: false                  # true = 每次灯同步/全量重发都打一行日志（排查用）
+  # Looper 状态灯（SW13=CC81 / SW14=CC82）。KPA 不回读 Looper 状态，
+  # 状态由 Pi 按 CC81/CC82 的按下序列推演（见 looper_state.py）。
+  looper_led: true                # false = 完全不碰这两颗灯
+  looper_blink_ms: 450            # 录音/叠录时 SW13 闪的半周期（毫秒）
 
 # ---- MIDI 输入桥接：G-System 的 MIDI OUT 接到 Pi 的 USB-MIDI IN ----
 # 2026-11-28 现场抓包确认 G-System 发的是标准 KPA CC 表（ch10）：
@@ -284,6 +288,7 @@ midi_in:
   # 宏 CC80 代发的 NRPN 参数号（页 125）：90=Trigger（按住播/松开停，2026-12-12 现场所配）
   # 93=Undo/Redo  94=Erase  91=Reverse  92=Half Speed。踏板按键只改一个参数号即可换功能。
   looper_macro_param: 90
+  looper_triple_window_s: 1.0     # 窗口内连踩三次 SW14 = 清空 loop（KPA 的窗口未公开，取 1 秒）
   kpa_channel: 1                   # 透传给 KPA 时改写的目标通道（1-based）
                                    # 必要性：libkp 自己的 CC47/CC50~54 都发在通道 1，
                                    # 且切 slot 有效；照抄 G-System 的 ch10 原始字节会被设备丢弃。
