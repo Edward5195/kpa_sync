@@ -68,9 +68,15 @@ class MidiSender:
         # 万一 thru，重发 81/82 就等于替人踩 Looper。灯用独立通道单独发。
         self.looper_led = bool(self.cfg.get("looper_led", True))
         self.looper_blink_ms = max(80, int(self.cfg.get("looper_blink_ms", 450) or 450))
+        # 常亮态的心跳重钉周期。现场实测：踏板固件在按键"抬起"时会清灯，
+        # 常亮（playing/stopped）只发一次就会被它清掉 —— 闪烁态因为每半周期
+        # 都在重发，反而看不出问题（2026-12-12：第一脚闪、第二脚灭）。
+        self.looper_reassert_ms = max(200, int(
+            self.cfg.get("looper_reassert_ms", 2000) or 2000))
         self._looper_state = ""
         self._looper_phase = -1
         self._looper_ports = 0
+        self._looper_next = 0.0
 
         # 重发确认（三重保险，全部绕过去重缓存）：
         # 现场 2026-12-07：踏板固件在"按键抬起"时会把刚点亮的灯清掉，而 Pi 的 CC 往往
@@ -228,7 +234,7 @@ class MidiSender:
                 self._close_named(name)
                 break
 
-    def _drive_looper(self) -> None:
+    def _drive_looper(self, force: bool = False) -> None:
         """按状态驱动 SW13 / SW14；闪烁只靠相位变化触发，与主循环频率无关。
 
         灯语义（现场约定 2026-12-12）：
@@ -237,19 +243,29 @@ class MidiSender:
             播放       -> SW13 常亮，SW14 灭
             停止       -> SW13 灭，SW14 常亮
             空         -> 两颗全灭
+
+        **常亮态必须周期性重钉**（`looper_reassert_ms`，默认 2s）：踏板固件在
+        按键抬起时会清灯，只发一次 127 会在你松脚那一刻被清掉。现场症状是
+        "第一脚闪、第二脚反而灭" —— 闪的那两个状态每半周期都在重发，所以看不出
+        这个问题；一旦进入常亮，单发就等于没发。`force=True` 用于踏板报文后的
+        全量重钉（`_resend_all` 只覆盖 `_last`，81/82 故意不在里面）。
         """
         if not self.looper_led or not self._looper_state or not self._ports:
             return
+        now = time.monotonic()
         state = self._looper_state
         if state in ("recording", "dubbing"):
-            phase = int(time.monotonic() * 1000.0 / self.looper_blink_ms) & 1
+            phase = int(now * 1000.0 / self.looper_blink_ms) & 1
         else:
             phase = 0
         ports_changed = len(self._ports) != self._looper_ports
-        if phase == self._looper_phase and not ports_changed:
+        due = (force or ports_changed or phase != self._looper_phase
+               or now >= self._looper_next)
+        if not due:
             return
         self._looper_phase = phase
         self._looper_ports = len(self._ports)
+        self._looper_next = now + self.looper_reassert_ms / 1000.0
         if state in ("recording", "dubbing"):
             on13, on14 = phase == 1, False
         elif state == "playing":
@@ -261,9 +277,9 @@ class MidiSender:
         self._send_cc_plain(81, 127 if on13 else 0)
         self._send_cc_plain(82, 127 if on14 else 0)
         if self._log_led:
-            log.warning("Looper 灯：%s -> SW13=%s SW14=%s（%d 路）",
+            log.warning("Looper 灯：%s -> SW13=%s SW14=%s（%d 路%s）",
                         state, "亮" if on13 else "灭", "亮" if on14 else "灭",
-                        len(self._ports))
+                        len(self._ports), "，强制" if force else "")
 
     def _resend_all(self) -> None:
         """把每一路当前认为的灯状态原样再发一遍（绕过去重缓存）。"""
@@ -285,6 +301,9 @@ class MidiSender:
                     log.error("重发 CC %d 失败（%s），关闭该路等待重扫: %s", cc, name, exc)
                     self._close_named(name)
                     break
+        # 81/82 不在 _last 里（避免重发等于替人踩 Looper），所以必须单独补钉一次：
+        # 踏板固件在抬键时清灯，这一发正好落在松开报文之后。
+        self._drive_looper(force=True)
 
     def consume_reopened(self) -> bool:
         """返回并清除“端口刚打开”标志，主循环据此请求全量状态补发。"""

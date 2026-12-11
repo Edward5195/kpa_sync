@@ -2554,6 +2554,40 @@ class LooperLedTests(unittest.TestCase):
         sender.tick()
         self.assertEqual(fake.ports[0].sent, [])
 
+    def test_led_steady_is_reasserted_periodically(self):
+        """常亮态必须周期性重钉 —— 踏板固件会在抬键时清灯。
+
+        现场症状（2026-12-12）：第一脚开始录音，SW13 正常闪；第二脚进播放，
+        灯反而灭了。因为闪烁态每半周期都在重发，而常亮态只发一次，正好被
+        固件在松开那一刻清掉。
+        """
+        from unittest import mock
+        sender, port = self._sender()
+        sender.set_looper("playing")
+        with mock.patch("midi_out.time.monotonic", return_value=100.0):
+            port.sent.clear()
+            sender.tick()
+            self.assertEqual([(m.control, m.value) for m in port.sent],
+                             [(81, 127), (82, 0)])
+        with mock.patch("midi_out.time.monotonic", return_value=100.2):
+            port.sent.clear()
+            sender.tick()
+            self.assertEqual(port.sent, [], "还没到心跳周期，不该重复发")
+        with mock.patch("midi_out.time.monotonic", return_value=103.0):
+            port.sent.clear()
+            sender.tick()
+            self.assertEqual([(m.control, m.value) for m in port.sent],
+                             [(81, 127), (82, 0)], "到周期必须重钉")
+
+    def test_led_reasserted_after_pedal_input(self):
+        """`_resend_all` 只覆盖 `_last`，81/82 不在里面，所以要单独补钉。"""
+        sender, port = self._sender()
+        sender.set_looper("stopped")
+        port.sent.clear()
+        sender._resend_all()
+        self.assertIn((81, 0), [(m.control, m.value) for m in port.sent])
+        self.assertIn((82, 127), [(m.control, m.value) for m in port.sent])
+
 
 if __name__ == "__main__":
     unittest.main()

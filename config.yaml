@@ -257,6 +257,8 @@ midi:
   # 状态由 Pi 按 CC81/CC82 的按下序列推演（见 looper_state.py）。
   looper_led: true                # false = 完全不碰这两颗灯
   looper_blink_ms: 450            # 录音/叠录时 SW13 闪的半周期（毫秒）
+  looper_reassert_ms: 2000        # 常亮态心跳重钉周期。踏板固件会在抬键时清灯，
+                                  # 常亮只发一次会被清掉（README 4.28）。别调到 2s 以上
 
 # ---- MIDI 输入桥接：G-System 的 MIDI OUT 接到 Pi 的 USB-MIDI IN ----
 # 2026-11-28 现场抓包确认 G-System 发的是标准 KPA CC 表（ch10）：
