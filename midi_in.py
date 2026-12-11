@@ -52,8 +52,10 @@ G-System 实测输出（ch10，现场抓包）：
         17 A   18 B   19 C   20 D   22 X   24 MOD   27 DLY(带 spillover)   29 REV
     v1.7.0 里 X=21 / MOD=22 是凭印象填的，与官方冲突（21 官方未定义，22 是 X、
     24 是 MOD），已改。26/28 是"无 spillover"版本，不用。
-    另新增 CC80 = Looper Undo/Redo 宏：KPA 的 Undo 只有 NRPN 入口（CC99=125,
-    CC98=93, CC06=0, CC38=1），单 CC 踏板一键发不出来，由 Pi 代发这一组。
+    另新增 CC80 = Looper 宏：Trigger / Undo / Erase 这些只有 NRPN 入口
+    （CC99=125, CC98=参数号, CC06=0, CC38=1），单 CC 踏板一键发不出来，
+    由 Pi 代发这一组。参数号由 `midi_in.looper_macro_param` 指定：
+    **90 = Trigger（默认，2026-12-12 现场所配）**，93 = Undo/Redo，94 = Erase。
 """
 from __future__ import annotations
 
@@ -97,13 +99,18 @@ FX_SLOTS = {
     29: "REV",  # reverb（带 spillover；28 是不带 spillover 的版本，不用）
 }
 
-# Looper 只有 Start(CC81) / Stop(CC82) 能用单 CC 控制；Undo/Erase/Reverse/半速
-# 全部是 NRPN（CC99=125 选 page 125，CC98=参数号，CC06=0，CC38=值）。单 CC 踏板
-# 一键发不出四连发，所以给一个"宏 CC"：踩下 → Pi 代发 NRPN，松开 → CC38=0。
-# 80 在官方文档里未定义，专用于本宏；脱机（踏板直插 KPA）时这一键无效。
-CC_LOOPER_UNDO = 80         # Looper Undo / Redo（NRPN 参数号 93）
+# Looper 里只有 Start(CC81) / Stop(CC82) 有独立单 CC；Trigger / Undo / Erase /
+# Reverse / 半速 全在 NRPN 页 125（CC99=125 选页，CC98=参数号，CC06=0，CC38=值）。
+# 单 CC 踏板一键发不出四连发，所以留一个"宏 CC"：踩下 → Pi 代发 NRPN，松开 → CC38=0。
+# 80 官方未定义，专用于本宏；脱机（踏板直插 KPA）时这一键无效。
+#
+# 2026-12-12 现场改配：这个宏从 "Undo/Redo（参数 93）" 改成 "Trigger（参数 90）"，
+# 由 `midi_in.looper_macro_param` 指定，改主意只动配置、不动代码。
+CC_LOOPER_MACRO = 80        # 宏 CC（踏板侧固定 80）
 NRPN_PAGE = 125             # 官方：Looper 相关参数在 page 125 ($7D)
-NRPN_LOOPER_UNDO = 93
+NRPN_LOOPER_TRIGGER = 90    # 90=Trigger（按住播、松开停，2026-12-12 实测通过）；93=Undo/Redo；94=Erase
+NRPN_LOOPER_UNDO = 93       # 兼容旧配置/旧测试
+CC_LOOPER_UNDO = CC_LOOPER_MACRO
 
 # KPA 参数流接受的 MIDI 通道（1-based）。libkp 的 CC_CHANNEL 是 0，即通道 1；
 # 它自己的 CC47/CC50~54 走这条通道切换 slot 有效，证明设备认的是通道 1。
@@ -224,27 +231,41 @@ def _cc_bytes(cc: int, value: int, kpa_channel: int = KPA_CHANNEL_DEFAULT) -> by
     return bytes([0xB0 | low, int(cc) & 0x7F, int(value) & 0x7F])
 
 
-def looper_undo_actions(kpa_channel: int = KPA_CHANNEL_DEFAULT,
-                        press: bool = True) -> list[tuple[str, list[bytes]]]:
-    """Looper Undo/Redo 的 NRPN 四连发（官方 page 125，参数号 93）。
+def looper_macro_actions(param: int = NRPN_LOOPER_TRIGGER,
+                         kpa_channel: int = KPA_CHANNEL_DEFAULT,
+                         press: bool = True) -> list[tuple[str, list[bytes]]]:
+    """Looper 宏的 NRPN 四连发（官方 page 125，参数号由 config 指定）。
 
     四连发必须在按下时一次性发完（顺序不能换：先选 page，再选参数，再给值）；
     松开只发 CC38=0，让 KPA 把它当作"按钮抬起"，与 Remote 上的行为一致。
+
+    `param` = 90 Trigger（默认）/ 93 Undo-Redo / 94 Erase / 91 Reverse / 92 Half Speed。
     """
+    try:
+        number = int(param) & 0x7F
+    except (TypeError, ValueError):
+        number = NRPN_LOOPER_TRIGGER
     if not press:
         return [("raw_seq", [_cc_bytes(38, 0, kpa_channel)])]
     return [("raw_seq", [
         _cc_bytes(99, NRPN_PAGE, kpa_channel),
-        _cc_bytes(98, NRPN_LOOPER_UNDO, kpa_channel),
+        _cc_bytes(98, number, kpa_channel),
         _cc_bytes(6, 0, kpa_channel),
         _cc_bytes(38, 1, kpa_channel),
     ])]
 
 
+def looper_undo_actions(kpa_channel: int = KPA_CHANNEL_DEFAULT,
+                        press: bool = True) -> list[tuple[str, list[bytes]]]:
+    """旧名，等价于 `looper_macro_actions(NRPN_LOOPER_UNDO, ...)`。"""
+    return looper_macro_actions(NRPN_LOOPER_UNDO, kpa_channel, press)
+
+
 def decode(msg, channel=None, updown_mode: str = "bank",
            passthrough_others: bool = True,
            kpa_channel: int = KPA_CHANNEL_DEFAULT,
-           fx_slots: dict[int, str] | None = None) -> list[tuple[str, object]]:
+           fx_slots: dict[int, str] | None = None,
+           looper_param: int = NRPN_LOOPER_TRIGGER) -> list[tuple[str, object]]:
     """把一条 mido 消息解码成 KpaClient 可执行的动作列表。
 
     `channel` 可以是单个通道号、逗号分隔字符串或列表（两块踏板各用一路 USB、
@@ -296,9 +317,10 @@ def decode(msg, channel=None, updown_mode: str = "bank",
         return [("tap", None)] if value >= PRESS_THRESHOLD else []
     if cc == CC_TUNER:
         return [("tuner", value >= PRESS_THRESHOLD)]
-    if cc == CC_LOOPER_UNDO:
+    if cc == CC_LOOPER_MACRO:
         # 宏：踩下发 NRPN 四连发，松开只发 CC38=0（KPA 按"按钮抬起"处理）。
-        return looper_undo_actions(kpa_channel, press=value >= PRESS_THRESHOLD)
+        return looper_macro_actions(looper_param, kpa_channel,
+                                    press=value >= PRESS_THRESHOLD)
 
     if 21 <= cc <= 29 and value >= PRESS_THRESHOLD:
         # KPA 的效果块 CC 都落在 21~29 这段（22=X / 24=MOD 已进表）。踩下时打一行，
@@ -328,6 +350,9 @@ class MidiBridge:
         self.channel_label = _channel_text(raw_channel)
         self.updown_mode = str(conf.get("updown_mode", "bank") or "bank").lower()
         self.kpa_channel = int(conf.get("kpa_channel", KPA_CHANNEL_DEFAULT) or 0)
+        # 宏 CC80 代发的 NRPN 参数号：90=Trigger（默认）/ 93=Undo-Redo / 94=Erase。
+        # 2026-12-12 现场把这一键从 Undo 改成 Trigger，改主意只动配置。
+        self.looper_param = int(conf.get("looper_macro_param", NRPN_LOOPER_TRIGGER) or 0)
         # 效果块 CC → 槽位：可被 config 覆盖，换踏板只改配置、不动代码。
         self.fx_map = _fx_map(conf.get("fx_map"))
         # 效果块去抖：Toggle 踏板一次踩踏只发一条消息，正常踩踏间隔 ≥0.5s，
@@ -510,7 +535,7 @@ class MidiBridge:
 
         actions = decode(msg, channel=self.channels, updown_mode=self.updown_mode,
                          passthrough_others=self.passthrough, kpa_channel=self.kpa_channel,
-                         fx_slots=self.fx_map)
+                         fx_slots=self.fx_map, looper_param=self.looper_param)
         for kind, arg in actions:
             if kind == "fx":
                 # 去抖按槽位计（不是按值）：万一踏板把 127/0 成对发，只认第一条。

@@ -210,13 +210,13 @@ kpa:
     reverb: "REV"
 
 midi:
-  # 桥接模式下（G-System OUT -> Pi 的 MIDI IN）这项输出没有收益：
-  # Pi 的 OUT 与 G-System 的 OUT 在同一根线上，继续回发 CC50~54 有形成
-  # MIDI 环路的真实风险；且踏板 LED 同步已实测无效。需要恢复旧行为再改 true。
-  enabled: false
+  # 向踏板回发 LED 状态（v1.8.0 起启用）：自制踏板是双向 gadget（amidi -l 显示 IO），
+  # 能收 CC 点灯。G-System 时代这项关着，因为它的 LED 只跟本地踩踏、不吃外部 CC。
+  # 若换回"单向"端口（只会发不会收），置 false 即可，不影响任何其他功能。
+  enabled: true
   # 输出端口名包含该关键字即匹配；留空则匹配第一个可用输出端口。
-  device_name_keyword: "USB MIDI"
-  channel: 10                      # 1~16；必须与 G-System 的 MIDI Channel 一致（现场设为 10）
+  device_name_keyword: "MIDI Adapter"   # 自制踏板：输出与输入同名（duplex 端口）
+  channel: 10                      # 1~16；与踏板接收通道一致（现场两块板都设 10）
   rescan_interval_s: 5.0           # 未就绪时的端口重扫周期
   # 注意：send_program_change（perf→PC）与 slot_pc_mode（slot→PC）不要同时开，
   # 两者都会发 PC，G-System 上会互相打架。二选一。
@@ -268,9 +268,9 @@ midi:
 #   * 其余 CC（音量、表情踏板等）：原样字节透传给 KPA（send_raw），仅改写通道位。
 midi_in:
   enabled: true                    # 接线改到 Pi 后设 true；不接就是收不到消息（无害）
-  device_name_keyword: "USB MIDI"  # 端口名关键字，可写多个（逗号分隔或 YAML 列表）
-                                   # 两块踏板各占一路 USB、名字不同时写成列表；
-                                   # 留空 = 接收全部输入端口（专用机器最省事）
+  # 端口名关键字，可写多个（逗号分隔或 YAML 列表）；两块踏板各占一路 USB、名字不同时
+  # 写成列表；留空 = 接收全部输入端口（专用机器最省事，但会把 Midi Through 也打开）。
+  device_name_keyword: "MIDI Adapter"  # 自制踏板：mido 端口名 "MIDI Adapter:…"
   channel: 10                      # 接收通道；0 = 不过滤，也可写 [10, 11] 或 "10,11"
   fx_map:                          # 效果块 CC → 槽位名（踏板可编程，换踏板只改这里）
     17: A                          # 默认值 = KPA 官方编号（见 MIDI Parameter Documentation）
@@ -281,6 +281,9 @@ midi_in:
     24: MOD
     27: DLY                        # 27 = 带 spillover；26 是不带 spillover 的版本
     29: REV                        # 29 = 带 spillover；28 是不带 spillover 的版本
+  # 宏 CC80 代发的 NRPN 参数号（页 125）：90=Trigger（按住播/松开停，2026-12-12 现场所配）
+  # 93=Undo/Redo  94=Erase  91=Reverse  92=Half Speed。踏板按键只改一个参数号即可换功能。
+  looper_macro_param: 90
   kpa_channel: 1                   # 透传给 KPA 时改写的目标通道（1-based）
                                    # 必要性：libkp 自己的 CC47/CC50~54 都发在通道 1，
                                    # 且切 slot 有效；照抄 G-System 的 ch10 原始字节会被设备丢弃。

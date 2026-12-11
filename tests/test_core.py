@@ -228,7 +228,10 @@ class StateTests(unittest.TestCase):
 class MidiTests(unittest.TestCase):
     def setUp(self):
         self.cfg = app_main.load_config(CONFIG_PATH)
-        self.fake = FakeMido(["USB MIDI [test]"])
+        # 假端口名跟着配置里的关键字走，换踏板只改配置时测试不会误报"打不开端口"。
+        keyword = str((self.cfg.get("midi") or {}).get("device_name_keyword") or "MIDI")
+        keyword = keyword.split(",")[0].strip() or "MIDI"
+        self.fake = FakeMido([f"{keyword} [test]"])
         self.old_mido = midi_out.mido
         midi_out.mido = self.fake
 
@@ -1613,10 +1616,15 @@ class MidiBridgeTests(unittest.TestCase):
     # ---- 配置 ----------------------------------------------------------
     def test_config_bridge_defaults(self):
         cfg = app_main.load_config(CONFIG_PATH)
-        self.assertFalse(bool(cfg["midi"].get("enabled", True)),
-                         "桥接模式下必须关闭 MIDI 输出，否则与 G-System 的 OUT 形成环路")
+        self.assertTrue(bool(cfg["midi"].get("enabled", False)),
+                        "v1.8.0 起 LED 同步启用：自制踏板是双向 gadget，能收 CC 点灯")
+        self.assertIn("MIDI Adapter", str(cfg["midi"]["device_name_keyword"]),
+                      "输出端口关键字要匹配现场踏板的 mido 端口名")
         self.assertTrue(bool(cfg["midi_in"]["enabled"]))
+        self.assertIn("MIDI Adapter", str(cfg["midi_in"]["device_name_keyword"]))
         self.assertEqual(int(cfg["midi_in"]["channel"]), 10)
+        self.assertEqual(int(cfg["midi_in"].get("looper_macro_param", 0)), 90,
+                         "宏 CC80 现场配的是 Trigger（页 125 参数 90）")
         self.assertEqual(str(cfg["midi_in"]["updown_mode"]), "bank",
                          "Up/Down 默认应是上一组/下一组")
         self.assertEqual(int(cfg["midi_in"]["kpa_channel"]), 1,
@@ -2353,8 +2361,8 @@ class HotplugTests(unittest.TestCase):
         self.assertEqual(midi_in.FX_SLOTS[27], "DLY")     # 带 spillover
         self.assertEqual(midi_in.FX_SLOTS[29], "REV")
 
-    def test_looper_undo_macro_sends_nrpn_sequence(self):
-        """Looper Undo 只有 NRPN 入口：踩下代发 99/98/06/38 四条，顺序不能换。"""
+    def test_looper_macro_sends_nrpn_sequence(self):
+        """宏 CC80 默认代发 Trigger（页 125 / 参数 90）：99/98/06/38 四条，顺序不能换。"""
         import mido
         press = midi_in.decode(
             mido.Message("control_change", channel=9, control=80, value=127),
@@ -2363,11 +2371,26 @@ class HotplugTests(unittest.TestCase):
         kind, seq = press[0]
         self.assertEqual(kind, "raw_seq")
         self.assertEqual([b.hex(" ") for b in seq],
-                         ["b0 63 7d", "b0 62 5d", "b0 06 00", "b0 26 01"])
+                         ["b0 63 7d", "b0 62 5a", "b0 06 00", "b0 26 01"])
         release = midi_in.decode(
             mido.Message("control_change", channel=9, control=80, value=0),
             channel=10, kpa_channel=1)
         self.assertEqual(release, [("raw_seq", [bytes.fromhex("b0 26 00")])])
+
+    def test_looper_macro_param_configurable(self):
+        """参数号可配：93 = Undo/Redo、94 = Erase，不用改代码。"""
+        import mido
+        msg = mido.Message("control_change", channel=9, control=80, value=127)
+        for param, hex_lsb in ((93, "b0 62 5d"), (94, "b0 62 5e")):
+            actions = midi_in.decode(msg, channel=10, kpa_channel=1, looper_param=param)
+            self.assertEqual(actions[0][1][1].hex(" "), hex_lsb)
+        # bridge 从 config 读同一个值
+        bridge = midi_in.MidiBridge({"midi_in": {"enabled": False, "looper_macro_param": 93}},
+                                    lambda kind, arg: None)
+        self.assertEqual(bridge.looper_param, 93)
+        default = midi_in.MidiBridge({"midi_in": {"enabled": False}},
+                                     lambda kind, arg: None)
+        self.assertEqual(default.looper_param, 90)
 
     def test_looper_undo_respects_kpa_channel(self):
         """代发的 NRPN 必须落在 KPA 认的通道（默认 1），否则设备静默丢弃。"""

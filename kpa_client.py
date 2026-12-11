@@ -868,7 +868,8 @@ class KpaClient:
                 elif kind == "tuner":
                     await model.tuner_mode(bool(arg))
                 elif kind == "raw_seq":
-                    # 软件代发的多消息序列（目前只有 Looper Undo 的 NRPN 四连发）。
+                    # 软件代发的多消息序列（目前是 Looper 宏的 NRPN 四连发：
+                    # 宏 CC80 → page 125 的 90 Trigger / 93 Undo / 94 Erase 等）。
                     # 必须按序一次发完：NRPN 靠"先选 page、再选参数、最后给值"生效，
                     # 中间插入别的 CC 会把这组参数选错。
                     seq = [bytes(b) for b in arg]
