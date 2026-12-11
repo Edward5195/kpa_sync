@@ -2555,11 +2555,12 @@ class LooperLedTests(unittest.TestCase):
         self.assertEqual(fake.ports[0].sent, [])
 
     def test_led_steady_is_reasserted_periodically(self):
-        """常亮态必须周期性重钉 —— 踏板固件会在抬键时清灯。
+        """常亮态必须周期性重钉，且周期不能慢于闪烁半周期。
 
-        现场症状（2026-12-12）：第一脚开始录音，SW13 正常闪；第二脚进播放，
-        灯反而灭了。因为闪烁态每半周期都在重发，而常亮态只发一次，正好被
-        固件在松开那一刻清掉。
+        现场两轮（2026-12-12）：完全不重钉 → 抬键被清一次就永久灭；
+        改成 2s 心跳 → 仍然"在闪"，只是占空比从约 50% 掉到不到 10%（状态确认是
+        playing，Pi 侧没算错）。说明踏板固件会周期性把灯刷回自己的开关状态，
+        我们发的电平只活到下一次扫描。所以稳态重钉必须跟闪烁一样勤。
         """
         from unittest import mock
         sender, port = self._sender()
@@ -2569,15 +2570,18 @@ class LooperLedTests(unittest.TestCase):
             sender.tick()
             self.assertEqual([(m.control, m.value) for m in port.sent],
                              [(81, 127), (82, 0)])
-        with mock.patch("midi_out.time.monotonic", return_value=100.2):
+        with mock.patch("midi_out.time.monotonic", return_value=100.05):
             port.sent.clear()
             sender.tick()
-            self.assertEqual(port.sent, [], "还没到心跳周期，不该重复发")
-        with mock.patch("midi_out.time.monotonic", return_value=103.0):
+            self.assertEqual(port.sent, [], "还没到重钉周期，不该重复发")
+        with mock.patch("midi_out.time.monotonic", return_value=100.3):
             port.sent.clear()
             sender.tick()
             self.assertEqual([(m.control, m.value) for m in port.sent],
                              [(81, 127), (82, 0)], "到周期必须重钉")
+        self.assertLessEqual(sender.looper_reassert_ms,
+                             sender.looper_blink_ms / 2,
+                             "稳态重钉必须不慢于闪烁半周期，否则稳态会变成闪")
 
     def test_led_reasserted_after_pedal_input(self):
         """`_resend_all` 只覆盖 `_last`，81/82 不在里面，所以要单独补钉。"""

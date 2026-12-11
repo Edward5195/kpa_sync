@@ -68,11 +68,14 @@ class MidiSender:
         # 万一 thru，重发 81/82 就等于替人踩 Looper。灯用独立通道单独发。
         self.looper_led = bool(self.cfg.get("looper_led", True))
         self.looper_blink_ms = max(80, int(self.cfg.get("looper_blink_ms", 450) or 450))
-        # 常亮态的心跳重钉周期。现场实测：踏板固件在按键"抬起"时会清灯，
-        # 常亮（playing/stopped）只发一次就会被它清掉 —— 闪烁态因为每半周期
-        # 都在重发，反而看不出问题（2026-12-12：第一脚闪、第二脚灭）。
-        self.looper_reassert_ms = max(200, int(
-            self.cfg.get("looper_reassert_ms", 2000) or 2000))
+        # 常亮态的重钉周期。现场实测两轮（2026-12-12）：
+        # ① 完全不重钉 -> 抬键被清一次就永久灭；
+        # ② 2s 心跳 -> 仍被当成"闪"，只是占空比从约 50% 变成不到 10%。
+        # 说明踏板固件会**周期性**把灯刷回自己的开关状态（扫描刷新），
+        # 我们发的电平只活到下一次扫描。所以常亮态的重钉周期必须**不大于**
+        # 闪烁的半周期，否则稳态看起来就是个低占空比的闪。
+        self.looper_reassert_ms = max(80, int(
+            self.cfg.get("looper_reassert_ms", 200) or 200))
         self._looper_state = ""
         self._looper_phase = -1
         self._looper_ports = 0
@@ -244,11 +247,12 @@ class MidiSender:
             停止       -> SW13 灭，SW14 常亮
             空         -> 两颗全灭
 
-        **常亮态必须周期性重钉**（`looper_reassert_ms`，默认 2s）：踏板固件在
-        按键抬起时会清灯，只发一次 127 会在你松脚那一刻被清掉。现场症状是
-        "第一脚闪、第二脚反而灭" —— 闪的那两个状态每半周期都在重发，所以看不出
-        这个问题；一旦进入常亮，单发就等于没发。`force=True` 用于踏板报文后的
-        全量重钉（`_resend_all` 只覆盖 `_last`，81/82 故意不在里面）。
+        **常亮态必须周期性重钉**（`looper_reassert_ms`，默认 200ms）：踏板固件
+        会周期性把灯刷回自己的开关状态，我们发的电平只活到下一次扫描。两轮现场
+        实测把它钉死了——不重钉则抬键后永久灭；2s 心跳则"还是闪，只是占空比
+        从约 50% 掉到不到 10%"。所以重钉周期不能慢于闪烁半周期，稳态才会是
+        "常亮"。`force=True` 用于踏板报文后的全量重钉（`_resend_all` 只覆盖
+        `_last`，81/82 故意不在里面）。
         """
         if not self.looper_led or not self._looper_state or not self._ports:
             return
