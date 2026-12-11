@@ -1338,7 +1338,7 @@ python selftest.py --seconds 8            # Mock KPA + 假 MIDI + dummy 屏幕�
 
 ---
 
-## 9. 验收记录（A1~A10）
+## 9. 验收记录（A1~A11）
 
 以下为验收项与测试方法；**实测结果需在真实 KPA Head + G-System 环境下填写**，不得用 Mock 结果代替。
 
@@ -1354,6 +1354,7 @@ python selftest.py --seconds 8            # Mock KPA + 假 MIDI + dummy 屏幕�
 | A8 | 进程自愈 | `sudo systemctl kill -s SIGSEGV kpa-sync` | ≤5s 自启并恢复 | **通过（约 2s）**：2026-12-06 21:53，pid 787 被 SIGSEGV 后由 `Restart=always`/`RestartSec=2` 拉起 pid 900（21:53:20.994），屏幕恢复完整状态 |
 | A9 | 参数可配 | 改任一 CC 号或 IP 后重启 | 生效且无需改代码 | **通过**：2026-12-06 21:53 把 `midi_in.channel` 10→11 后重启，日志打印 `接收通道 11`；还原为 10 后回 `接收通道 10`。全程未改代码 |
 | A10 | 长稳 | 连续运行 4 小时 | 内存增长 <50MB，无掉线累积、无日志爆量 | **通过（138h39m，四项阈值均满足）**：2026-11-30 00:05 → 12-05 18:44 单进程连续运行，`RECONN`=0、`reconnecting`/`会话结束`/`无应答`=0、`写入未生效`=0、对账漂移=0，保活 350 次无缺行，日志无爆量。内存四点：32h52m **60912KB** → 47h42m **61072KB** → 95h17m **67056KB** → 138h39m **67128KB**（全程 +6.2MB，远低于 50MB 阈值）；`VmHWM` 恒等于 `VmRSS`，无"涨上去又降回"的锯齿。**末段 43h22m 仅 +72KB（≈1.7KB/h），已收敛** |
+| A11 | Looper 状态灯 | SW13 连踩三脚（录音→播放→叠录）、SW14 停止、SW14 连踩三次清空 | SW13：录音/叠录闪、播放常亮；SW14：停止时常亮、其余灭；清空后双灭 | **通过（2026-12-12，v1.9.4）**：四步逐项确认，"录音闪 / 播放常亮 / 叠录转闪 / 停止亮 SW14 / 三连清空双灭"全部正确，无残留灯、无需重启。**前提**：踏板配置软件里 SW13/SW14 两颗灯的 LED 模式必须是"常亮（电平）"——设成"闪烁"会让播放态显示成闪，与软件无关（见 4.28 第四轮，这一条曾让我们连改三版）。**已知限制**：在 KPA 面板上操作 Looper，灯不跟（面板按键不经过 Pi，状态靠 Pi 推演） |
 
 > A10 内存的测法（供复现）：`MemoryCurrent` 在本机为 `[not set]`（unit 未开 cgroup 记账，非故障），改用
 > `ps -o rss=,etime= -p $(systemctl show -p MainPID --value kpa-sync); grep -E 'VmRSS|VmHWM' /proc/$(systemctl show -p MainPID --value kpa-sync)/status`。
