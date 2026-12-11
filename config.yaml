@@ -257,10 +257,9 @@ midi:
   # 状态由 Pi 按 CC81/CC82 的按下序列推演（见 looper_state.py）。
   looper_led: true                # false = 完全不碰这两颗灯
   looper_blink_ms: 450            # 录音/叠录时 SW13 闪的半周期（毫秒）
-  looper_reassert_ms: 60          # 常亮态重钉周期。踏板固件按固定周期扫描刷灯，发的
-                                  # 电平只活到下一次扫描；实测 2s -> 低占空比闪、
-                                  # 200ms -> 轻微规律闪动，故压到 60ms（README 4.28）。
-                                  # 仍然是闪就降到 40 或 30，别往上调
+  looper_reassert_ms: 2000        # 常亮态重钉周期，只当安全网（覆盖踏板抬键清灯）。
+                                  # 灯闪不要调这个 —— 先查踏板软件里那颗灯的 LED 模式
+                                  # 是否设成了"闪烁"（README 4.28 第四轮）
 
 # ---- MIDI 输入桥接：G-System 的 MIDI OUT 接到 Pi 的 USB-MIDI IN ----
 # 2026-11-28 现场抓包确认 G-System 发的是标准 KPA CC 表（ch10）：
