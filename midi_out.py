@@ -68,14 +68,15 @@ class MidiSender:
         # 万一 thru，重发 81/82 就等于替人踩 Looper。灯用独立通道单独发。
         self.looper_led = bool(self.cfg.get("looper_led", True))
         self.looper_blink_ms = max(80, int(self.cfg.get("looper_blink_ms", 450) or 450))
-        # 常亮态的重钉周期。现场实测两轮（2026-12-12）：
+        # 常亮态的重钉周期。现场实测三轮（2026-12-12）：
         # ① 完全不重钉 -> 抬键被清一次就永久灭；
-        # ② 2s 心跳 -> 仍被当成"闪"，只是占空比从约 50% 变成不到 10%。
-        # 说明踏板固件会**周期性**把灯刷回自己的开关状态（扫描刷新），
-        # 我们发的电平只活到下一次扫描。所以常亮态的重钉周期必须**不大于**
-        # 闪烁的半周期，否则稳态看起来就是个低占空比的闪。
-        self.looper_reassert_ms = max(80, int(
-            self.cfg.get("looper_reassert_ms", 200) or 200))
+        # ② 2s 心跳 -> "还是闪"，占空比从约 50% 掉到不到 10%；
+        # ③ 200ms -> "轻微闪动，而且很规律"。
+        # 说明踏板固件的扫描周期比 200ms 还短，重钉必须更快才能盖住扫描。
+        # 取 60ms：主循环 tick 是 20ms 一拍，能可靠命中；40ms 留余量。
+        # 代价是稳态下每秒约 16 条 CC，USB-MIDI 上属噪声级。
+        self.looper_reassert_ms = max(30, int(
+            self.cfg.get("looper_reassert_ms", 60) or 60))
         self._looper_state = ""
         self._looper_phase = -1
         self._looper_ports = 0
@@ -247,12 +248,13 @@ class MidiSender:
             停止       -> SW13 灭，SW14 常亮
             空         -> 两颗全灭
 
-        **常亮态必须周期性重钉**（`looper_reassert_ms`，默认 200ms）：踏板固件
-        会周期性把灯刷回自己的开关状态，我们发的电平只活到下一次扫描。两轮现场
-        实测把它钉死了——不重钉则抬键后永久灭；2s 心跳则"还是闪，只是占空比
-        从约 50% 掉到不到 10%"。所以重钉周期不能慢于闪烁半周期，稳态才会是
-        "常亮"。`force=True` 用于踏板报文后的全量重钉（`_resend_all` 只覆盖
-        `_last`，81/82 故意不在里面）。
+        **常亮态必须高频重钉**（`looper_reassert_ms`，默认 60ms）：踏板固件是
+        按固定周期扫描刷灯的，我们发的电平只活到下一次扫描。三轮现场实测把它
+        钉死了——不重钉则抬键后永久灭；2s 心跳则"还是闪，占空比 <10%"；
+        200ms 则"轻微闪动、很规律"。所以只能一路压到主循环节拍（20ms）的
+        量级。重钉时**只发该亮的那颗**，灭的只在状态变化时发一次。
+        `force=True` 用于踏板报文后的全量重钉（`_resend_all` 只覆盖 `_last`，
+        81/82 故意不在里面）。
         """
         if not self.looper_led or not self._looper_state or not self._ports:
             return
@@ -263,9 +265,9 @@ class MidiSender:
         else:
             phase = 0
         ports_changed = len(self._ports) != self._looper_ports
-        due = (force or ports_changed or phase != self._looper_phase
-               or now >= self._looper_next)
-        if not due:
+        changed = force or ports_changed or phase != self._looper_phase
+        due = now >= self._looper_next
+        if not (changed or due):
             return
         self._looper_phase = phase
         self._looper_ports = len(self._ports)
@@ -278,9 +280,13 @@ class MidiSender:
             on13, on14 = False, True
         else:                  # empty / 未知状态 -> 全灭：宁可没信息，也不留假信息
             on13, on14 = False, False
-        self._send_cc_plain(81, 127 if on13 else 0)
-        self._send_cc_plain(82, 127 if on14 else 0)
-        if self._log_led:
+        # 只对"该亮"的灯按重钉节奏反复下发；"该灭"的灯只在状态变化时发一次。
+        # 灭的灯本来就该灭，固件扫描会自然维持，反复发 0 纯属占用通道。
+        if changed or on13:
+            self._send_cc_plain(81, 127 if on13 else 0)
+        if changed or on14:
+            self._send_cc_plain(82, 127 if on14 else 0)
+        if self._log_led and changed:
             log.warning("Looper 灯：%s -> SW13=%s SW14=%s（%d 路%s）",
                         state, "亮" if on13 else "灭", "亮" if on14 else "灭",
                         len(self._ports), "，强制" if force else "")

@@ -2578,7 +2578,7 @@ class LooperLedTests(unittest.TestCase):
             port.sent.clear()
             sender.tick()
             self.assertEqual([(m.control, m.value) for m in port.sent],
-                             [(81, 127), (82, 0)], "到周期必须重钉")
+                             [(81, 127)], "到周期必须重钉；灭的那颗只在变化时发")
         self.assertLessEqual(sender.looper_reassert_ms,
                              sender.looper_blink_ms / 2,
                              "稳态重钉必须不慢于闪烁半周期，否则稳态会变成闪")
