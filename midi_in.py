@@ -108,7 +108,7 @@ FX_SLOTS = {
 # 由 `midi_in.looper_macro_param` 指定，改主意只动配置、不动代码。
 CC_LOOPER_MACRO = 80        # 宏 CC（踏板侧固定 80）
 NRPN_PAGE = 125             # 官方：Looper 相关参数在 page 125 ($7D)
-NRPN_LOOPER_TRIGGER = 90    # 90=Trigger（按住播、松开停，2026-12-12 实测通过）；93=Undo/Redo；94=Erase
+NRPN_LOOPER_TRIGGER = 90    # 90=Trigger（按住播、松开停）；93=Undo/Redo；94=Erase
 NRPN_LOOPER_UNDO = 93       # 兼容旧配置/旧测试
 CC_LOOPER_UNDO = CC_LOOPER_MACRO
 
